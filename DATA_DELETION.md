@@ -1,0 +1,1 @@
+# Data Deletion\n\nDocument the app's actual storage locations before release. Provide in-app steps to clear pairing/session history and local preferences, explain Android's app-data clearing/uninstall behavior, and identify any server-side data deletion process if remote services are introduced. Do not promise deletion of data that the app cannot control.\n

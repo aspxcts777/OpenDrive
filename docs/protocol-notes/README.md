@@ -1,0 +1,1 @@
+# Protocol research notes\n\nDocument observations from lawful interoperability testing. Avoid publishing secrets, keys, or authentication material.\n

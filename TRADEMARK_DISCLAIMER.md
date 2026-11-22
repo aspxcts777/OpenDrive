@@ -1,0 +1,1 @@
+# Trademark Disclaimer\n\nOpenDrive is an independent, unofficial project and is not affiliated with, endorsed by, or sponsored by Apple Inc., Google LLC, or any vehicle manufacturer. Apple, CarPlay, Android, Android Auto, and vehicle marks are trademarks of their respective owners. Use of names is solely for compatibility identification and descriptive purposes.\n

@@ -1,0 +1,1 @@
+# Architecture notes\n\nRecord component boundaries, lifecycle ownership, threading, and data flow here.\n

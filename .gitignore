@@ -1,0 +1,22 @@
+# Android / Gradle
+.gradle/
+build/
+**/build/
+local.properties
+*.iml
+
+# Rust
+target/
+**/target/
+
+# Native build outputs
+.cxx/
+.externalNativeBuild/
+*.so
+*.o
+*.a
+
+# IDE
+.idea/
+.vscode/
+.DS_Store
