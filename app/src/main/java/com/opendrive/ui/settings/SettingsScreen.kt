@@ -1,0 +1,539 @@
+package com.opendrive.ui.settings
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.opendrive.R
+import com.opendrive.androidauto.AndroidAutoResolution
+import com.opendrive.androidauto.AndroidAutoTransportMode
+import com.opendrive.androidauto.AndroidAutoVideoCodec
+import com.opendrive.carplay.CarPlayHotspotMode
+import com.opendrive.carplay.CarPlayResolutionPreset
+import com.opendrive.carplay.CarPlayTransportMode
+import com.opendrive.session.OpenDriveSettings
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun SettingsScreen(
+    settings: OpenDriveSettings,
+    sessionActive: Boolean,
+    rustTelemetry: String,
+    detectedScreenWidth: Int,
+    detectedScreenHeight: Int,
+    oemIconBitmap: Bitmap?,
+    onSave: (OpenDriveSettings) -> Unit,
+    onSaveAndReconnect: (OpenDriveSettings) -> Unit,
+    onDisconnect: () -> Unit,
+    onPickOemIcon: () -> Unit,
+    onResetOemIcon: () -> Unit,
+    onPickCarPlayCert: () -> Unit,
+    onPickCarPlayKey: () -> Unit,
+    onScanCarPlayFolder: () -> Unit,
+    onPickAaCert: () -> Unit,
+    onPickAaKey: () -> Unit,
+    onBack: () -> Unit
+) {
+    var draft by remember { mutableStateOf(settings) }
+    LaunchedEffect(
+        settings.oemIconPath,
+        settings.carPlayLocalCertUri,
+        settings.carPlayLocalKeyUri,
+        settings.aaClientCertUri,
+        settings.aaClientKeyUri
+    ) {
+        draft = draft.copy(
+            oemIconPath = settings.oemIconPath,
+            carPlayLocalCertUri = settings.carPlayLocalCertUri,
+            carPlayLocalKeyUri = settings.carPlayLocalKeyUri,
+            aaClientCertUri = settings.aaClientCertUri,
+            aaClientKeyUri = settings.aaClientKeyUri
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0xFF0A0D14))
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .padding(24.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "OpenDrive Settings",
+                    color = Color.White,
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Configure Apple CarPlay (xcertplay) & Android Auto (open-headunit). Swipe down with 3 fingers during projection to return here.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 13.sp
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(onClick = onBack) {
+                    Text("Back", color = Color.White)
+                }
+                if (sessionActive) {
+                    OutlinedButton(onClick = onDisconnect) {
+                        Text("Disconnect", color = Color(0xFFF87171))
+                    }
+                }
+                OutlinedButton(
+                    onClick = {
+                        onSave(draft)
+                        onBack()
+                    }
+                ) {
+                    Text("Save", color = Color.White)
+                }
+                Button(
+                    onClick = { onSaveAndReconnect(draft) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
+                ) {
+                    Text("Save & Reconnect", color = Color.White)
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            // General + Rust Telemetry
+            SettingsSection(title = "General & Rust Core") {
+                ToggleRow(
+                    label = "Auto-connect on USB attach",
+                    checked = draft.autoConnectUsb,
+                    onCheckedChange = { draft = draft.copy(autoConnectUsb = it) }
+                )
+                if (rustTelemetry.isNotBlank()) {
+                    Text(
+                        text = "Telemetry: $rustTelemetry",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            // Vehicle / OEM Emblem & Name
+            SettingsSection(title = "Vehicle / OEM Identity") {
+                Text(
+                    text = "Customize the CarPlay home-button icon & label, Android Auto vehicle identity, and OpenDrive header.",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (oemIconBitmap != null) {
+                        Image(
+                            bitmap = oemIconBitmap.asImageBitmap(),
+                            contentDescription = "Selected OEM emblem",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                    } else {
+                        Image(
+                            painter = painterResource(id = R.drawable.ic_opendrive_logo),
+                            contentDescription = "Default OpenDrive emblem",
+                            modifier = Modifier
+                                .size(64.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(onClick = onPickOemIcon) {
+                            Text("Choose Car Emblem", color = Color.White)
+                        }
+                        if (draft.oemIconPath.isNotBlank()) {
+                            OutlinedButton(onClick = {
+                                draft = draft.copy(oemIconPath = "")
+                                onResetOemIcon()
+                            }) {
+                                Text("Reset Default Icon", color = Color(0xFFF87171))
+                            }
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        DarkTextField(
+                            value = draft.oemName,
+                            label = "Car Brand / OEM Name (e.g. Porsche, BMW, Honda)",
+                            onValueChange = { draft = draft.copy(oemName = it) }
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        DarkTextField(
+                            value = draft.oemModel,
+                            label = "Model / Head Unit Label",
+                            onValueChange = { draft = draft.copy(oemModel = it) }
+                        )
+                    }
+                }
+            }
+
+            // Apple CarPlay (xcertplay)
+            SettingsSection(title = "Apple CarPlay (xcertplay)") {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onPickCarPlayCert) {
+                        Text(
+                            text = if (draft.carPlayLocalCertUri.isBlank()) {
+                                "Pick .p7b Certificate"
+                            } else {
+                                "Change .p7b Certificate"
+                            },
+                            color = Color.White
+                        )
+                    }
+                    OutlinedButton(onClick = onPickCarPlayKey) {
+                        Text(
+                            text = if (draft.carPlayLocalKeyUri.isBlank()) {
+                                "Pick .pk8 Private Key"
+                            } else {
+                                "Change .pk8 Private Key"
+                            },
+                            color = Color.White
+                        )
+                    }
+                    OutlinedButton(onClick = onScanCarPlayFolder) {
+                        Text("Rescan assets/mfi", color = Color.White)
+                    }
+                }
+
+                Text("Default Transport", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CarPlayTransportMode.entries.forEach { mode ->
+                        ChoiceChip(
+                            label = mode.name,
+                            selected = draft.carPlayTransport == mode,
+                            accent = Color(0xFF0A84FF),
+                            onClick = { draft = draft.copy(carPlayTransport = mode) }
+                        )
+                    }
+                }
+
+                Text("CarPlay Resolution", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CarPlayResolutionPreset.entries.forEach { preset ->
+                        val chipLabel = if (preset == CarPlayResolutionPreset.NATIVE) {
+                            "Auto (${detectedScreenWidth}x$detectedScreenHeight)"
+                        } else {
+                            preset.label
+                        }
+                        ChoiceChip(
+                            label = chipLabel,
+                            selected = draft.carPlayResolutionPreset == preset,
+                            accent = Color(0xFF0A84FF),
+                            onClick = { draft = draft.copy(carPlayResolutionPreset = preset) }
+                        )
+                    }
+                }
+
+                if (draft.carPlayResolutionPreset == CarPlayResolutionPreset.CUSTOM) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.carPlayWidth.toString(),
+                                label = "Custom Width (px)",
+                                onValueChange = { raw ->
+                                    raw.toIntOrNull()?.let { w ->
+                                        draft = draft.copy(carPlayWidth = w.coerceIn(320, 4096))
+                                    }
+                                }
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.carPlayHeight.toString(),
+                                label = "Custom Height (px)",
+                                onValueChange = { raw ->
+                                    raw.toIntOrNull()?.let { h ->
+                                        draft = draft.copy(carPlayHeight = h.coerceIn(240, 4096))
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Text("Display Scale & Frame Rate", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(5, 7, 8, 9, 10).forEach { tenths ->
+                        val scaleLabel = if (tenths == 10) "1.0x (Full)" else "${tenths / 10}.${tenths % 10}x"
+                        ChoiceChip(
+                            label = scaleLabel,
+                            selected = draft.carPlayScaleTenths == tenths,
+                            accent = Color(0xFF0A84FF),
+                            onClick = { draft = draft.copy(carPlayScaleTenths = tenths) }
+                        )
+                    }
+                    listOf(30, 60).forEach { fps ->
+                        ChoiceChip(
+                            label = "$fps FPS",
+                            selected = draft.carPlayFps == fps,
+                            accent = Color(0xFF0A84FF),
+                            onClick = { draft = draft.copy(carPlayFps = fps) }
+                        )
+                    }
+                }
+
+                Text("Wireless Hotspot Mode", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    CarPlayHotspotMode.entries.forEach { hs ->
+                        ChoiceChip(
+                            label = hs.name,
+                            selected = draft.carPlayHotspotMode == hs,
+                            accent = Color(0xFF0A84FF),
+                            onClick = { draft = draft.copy(carPlayHotspotMode = hs) }
+                        )
+                    }
+                }
+
+                ToggleRow(
+                    label = "HEVC (H.265) video",
+                    checked = draft.carPlayHevc,
+                    onCheckedChange = { draft = draft.copy(carPlayHevc = it) }
+                )
+                ToggleRow(
+                    label = "Right-Hand Drive layout",
+                    checked = draft.carPlayRightHandDrive,
+                    onCheckedChange = { draft = draft.copy(carPlayRightHandDrive = it) }
+                )
+                ToggleRow(
+                    label = "CarPlay Microphone Uplink",
+                    checked = draft.carPlayMicEnabled,
+                    onCheckedChange = { draft = draft.copy(carPlayMicEnabled = it) }
+                )
+                ToggleRow(
+                    label = "Report GPS Location to iPhone",
+                    checked = draft.carPlayLocationEnabled,
+                    onCheckedChange = { draft = draft.copy(carPlayLocationEnabled = it) }
+                )
+            }
+
+            // Android Auto (open-headunit)
+            SettingsSection(title = "Android Auto (open-headunit)") {
+                Text("Default Transport", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AndroidAutoTransportMode.entries.forEach { mode ->
+                        ChoiceChip(
+                            label = mode.name,
+                            selected = draft.aaTransport == mode,
+                            accent = Color(0xFF30D158),
+                            onClick = { draft = draft.copy(aaTransport = mode) }
+                        )
+                    }
+                }
+
+                DarkTextField(
+                    value = draft.aaServerIp,
+                    label = "Headunit Server IP (for HEADUNIT_SERVER_TCP)",
+                    onValueChange = { draft = draft.copy(aaServerIp = it) }
+                )
+                DarkTextField(
+                    value = draft.aaTargetBluetoothMac,
+                    label = "Phone Bluetooth MAC (optional Native AA wake target)",
+                    onValueChange = { draft = draft.copy(aaTargetBluetoothMac = it) }
+                )
+
+                Text("Projection Resolution", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AndroidAutoResolution.entries.forEach { res ->
+                        ChoiceChip(
+                            label = "${res.width}x${res.height}",
+                            selected = draft.aaResolution == res,
+                            accent = Color(0xFF30D158),
+                            onClick = { draft = draft.copy(aaResolution = res) }
+                        )
+                    }
+                }
+
+                Text("Video Codec", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AndroidAutoVideoCodec.entries.forEach { codec ->
+                        ChoiceChip(
+                            label = codec.name,
+                            selected = draft.aaCodec == codec,
+                            accent = Color(0xFF30D158),
+                            onClick = { draft = draft.copy(aaCodec = codec) }
+                        )
+                    }
+                }
+
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedButton(onClick = onPickAaCert) {
+                        Text(
+                            if (draft.aaClientCertUri.isBlank()) "Import AA TLS Cert" else "AA Cert Imported",
+                            color = Color.White
+                        )
+                    }
+                    OutlinedButton(onClick = onPickAaKey) {
+                        Text(
+                            if (draft.aaClientKeyUri.isBlank()) "Import AA TLS Key" else "AA Key Imported",
+                            color = Color.White
+                        )
+                    }
+                }
+
+                ToggleRow(
+                    label = "Use Wi-Fi Direct for Native AA (else LocalOnlyHotspot)",
+                    checked = draft.aaUseWifiDirect,
+                    onCheckedChange = { draft = draft.copy(aaUseWifiDirect = it) }
+                )
+                ToggleRow(
+                    label = "Android Auto Audio Output",
+                    checked = draft.aaAudioEnabled,
+                    onCheckedChange = { draft = draft.copy(aaAudioEnabled = it) }
+                )
+                ToggleRow(
+                    label = "Android Auto Microphone Uplink",
+                    checked = draft.aaMicEnabled,
+                    onCheckedChange = { draft = draft.copy(aaMicEnabled = it) }
+                )
+                ToggleRow(
+                    label = "Night Mode",
+                    checked = draft.aaNightMode,
+                    onCheckedChange = { draft = draft.copy(aaNightMode = it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsSection(
+    title: String,
+    content: @Composable () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
+            .background(Color(0xFF141821))
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Text(
+            text = title,
+            color = Color.White,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold
+        )
+        content()
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    label: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text = label, color = Color(0xFFE2E8F0), fontSize = 14.sp)
+        Switch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+}
+
+@Composable
+private fun ChoiceChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Button(
+        onClick = onClick,
+        shape = RoundedCornerShape(12.dp),
+        colors = ButtonDefaults.buttonColors(
+            containerColor = if (selected) accent else Color(0xFF1E293B),
+            contentColor = Color.White
+        )
+    ) {
+        Text(label, fontSize = 12.sp)
+    }
+}
+
+@Composable
+private fun DarkTextField(
+    value: String,
+    label: String,
+    onValueChange: (String) -> Unit
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        label = { Text(label) },
+        singleLine = true,
+        modifier = Modifier.fillMaxWidth(),
+        colors = OutlinedTextFieldDefaults.colors(
+            focusedTextColor = Color.White,
+            unfocusedTextColor = Color.White,
+            focusedLabelColor = Color(0xFF94A3B8),
+            unfocusedLabelColor = Color(0xFF94A3B8)
+        )
+    )
+}

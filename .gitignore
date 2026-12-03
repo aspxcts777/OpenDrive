@@ -20,3 +20,8 @@ target/
 .idea/
 .vscode/
 .DS_Store
+
+# Local CarPlay credentials dropped into assets/mfi before building
+app/src/main/assets/mfi/*.p7b
+app/src/main/assets/mfi/*.pk8
+

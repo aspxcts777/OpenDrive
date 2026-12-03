@@ -1,21 +1,33 @@
 package com.opendrive.ui.home
 
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -23,163 +35,336 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.opendrive.ui.projection.ProjectionMode
+import com.opendrive.R
+import com.opendrive.androidauto.AndroidAutoTransportMode
+import com.opendrive.carplay.CarPlayResolutionPreset
+import com.opendrive.carplay.CarPlayTransportMode
+import com.opendrive.session.OpenDriveUiState
+import com.opendrive.usb.DetectedUsbDevice
+import com.opendrive.usb.DetectedUsbRole
 
 @Composable
 fun HomeScreen(
-    engineReady: Boolean,
-    onLaunchMode: (ProjectionMode) -> Unit
+    uiState: OpenDriveUiState,
+    onStartCarPlay: (CarPlayTransportMode) -> Unit,
+    onStartAndroidAuto: (AndroidAutoTransportMode) -> Unit,
+    onRequestUsbPermission: (DetectedUsbDevice) -> Unit,
+    onRefreshDevices: () -> Unit,
+    onOpenSettings: () -> Unit
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0D14))
-            .padding(24.dp),
+            .windowInsetsPadding(WindowInsets.displayCutout)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Header: OpenDrive branding + native engine status
+        // Header: OEM / OpenDrive branding + Rust engine status + Settings button
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(
-                    text = "OpenDrive",
-                    color = Color.White,
-                    fontSize = 30.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Unified CarPlay & Android Auto Receiver",
-                    color = Color(0xFF94A3B8),
-                    fontSize = 14.sp
-                )
+            Row(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val customBitmap = uiState.oemIconBitmap
+                if (customBitmap != null) {
+                    Image(
+                        bitmap = customBitmap.asImageBitmap(),
+                        contentDescription = "Vehicle emblem",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    )
+                } else {
+                    Image(
+                        painter = painterResource(id = R.drawable.ic_opendrive_logo),
+                        contentDescription = "OpenDrive icon",
+                        modifier = Modifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                    )
+                }
+                val displayBrand = uiState.settings.oemName.trim().ifBlank { "OpenDrive" }
+                Column {
+                    Text(
+                        text = displayBrand,
+                        color = Color.White,
+                        fontSize = 26.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = if (displayBrand == "OpenDrive") {
+                            "Unified Wired & Wireless CarPlay + Android Auto Receiver"
+                        } else {
+                            "Powered by OpenDrive · Wired & Wireless CarPlay + Android Auto"
+                        },
+                        color = Color(0xFF94A3B8),
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
 
-            StatusPill(
-                label = if (engineReady) "Rust Core: Connected" else "UI Shell (JNI Pending)",
-                dotColor = if (engineReady) Color(0xFF30D158) else Color(0xFFF59E0B)
-            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatusPill(
+                    label = if (uiState.rustEngineReady) {
+                        "Rust Core v${uiState.rustEngineVersion}: Ready"
+                    } else {
+                        "Rust Core: Fallback"
+                    },
+                    dotColor = if (uiState.rustEngineReady) Color(0xFF30D158) else Color(0xFFF59E0B)
+                )
+
+                OutlinedButton(
+                    onClick = onOpenSettings,
+                    shape = RoundedCornerShape(999.dp)
+                ) {
+                    Text("Settings", color = Color.White, fontSize = 13.sp)
+                }
+            }
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Main launch tiles
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
-            horizontalArrangement = Arrangement.spacedBy(20.dp)
+            horizontalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            ReceiverTile(
+            val cpResSummary = when (uiState.settings.carPlayResolutionPreset) {
+                CarPlayResolutionPreset.NATIVE ->
+                    "Native ${uiState.detectedScreenWidth}x${uiState.detectedScreenHeight}"
+                CarPlayResolutionPreset.CUSTOM ->
+                    "${uiState.settings.carPlayWidth}x${uiState.settings.carPlayHeight}"
+                else -> uiState.settings.carPlayResolutionPreset.label
+            }
+            val cpScaleSuffix = if (uiState.settings.carPlayScaleTenths < 10) {
+                " (${uiState.settings.carPlayScaleTenths / 10}.${uiState.settings.carPlayScaleTenths % 10}x)"
+            } else {
+                ""
+            }
+            ReceiverCard(
                 title = "Apple CarPlay",
-                subtitle = "Wired USB & Wireless · Tap to open preview shell",
-                badge = "iOS",
+                subtitle = "Powered by xcertplay · $cpResSummary@${uiState.settings.carPlayFps}$cpScaleSuffix",
+                badge = "iOS · CARPLAY",
                 accentColor = Color(0xFF0A84FF),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                onClick = { onLaunchMode(ProjectionMode.CARPLAY) }
+                primaryActionLabel = "Wired USB",
+                onPrimaryAction = { onStartCarPlay(CarPlayTransportMode.WIRED) },
+                secondaryActions = listOf(
+                    "Wireless" to { onStartCarPlay(CarPlayTransportMode.WIRELESS) }
+                )
             )
 
-            ReceiverTile(
+            ReceiverCard(
                 title = "Android Auto",
-                subtitle = "Wired USB & Wireless · Tap to open preview shell",
-                badge = "ANDROID",
+                subtitle = "Powered by open-headunit · ${uiState.settings.aaResolution.width}x${uiState.settings.aaResolution.height} · ${uiState.settings.aaCodec.name}",
+                badge = "ANDROID AUTO",
                 accentColor = Color(0xFF30D158),
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight(),
-                onClick = { onLaunchMode(ProjectionMode.ANDROID_AUTO) }
+                primaryActionLabel = "Wired USB",
+                onPrimaryAction = { onStartAndroidAuto(AndroidAutoTransportMode.WIRED_USB) },
+                secondaryActions = listOf(
+                    "Wireless Native" to { onStartAndroidAuto(AndroidAutoTransportMode.WIRELESS_NATIVE) },
+                    "Headunit TCP" to { onStartAndroidAuto(AndroidAutoTransportMode.HEADUNIT_SERVER_TCP) }
+                )
             )
         }
 
-        Spacer(modifier = Modifier.height(20.dp))
+        Spacer(modifier = Modifier.height(12.dp))
 
-        // Bottom connection bar
+        // Bottom hardware & connection status bar
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(18.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Color(0xFF141821))
-                .padding(horizontal = 20.dp, vertical = 16.dp),
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text(
-                    text = "Connection Status: Disconnected",
+                    text = "Status: ${uiState.connectionStatus}",
                     color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+                val usbSummary = if (uiState.usbDevices.isEmpty()) {
+                    "USB: No devices attached"
+                } else {
+                    uiState.usbDevices.joinToString(" | ") { dev ->
+                        val perm = if (dev.hasPermission) "permitted" else "tap Grant USB"
+                        "${dev.displayName} [${dev.role.name}, $perm]"
+                    }
+                }
+                val wifiCaps = uiState.wifiCapabilities
+                val wirelessSummary = buildString {
+                    append("BT Paired: ${uiState.bondedPhones.size}")
+                    if (wifiCaps != null) {
+                        append(" · Wi-Fi P2P: ${if (wifiCaps.p2pSupported) "Yes" else "No"}")
+                        append(" · 5GHz: ${if (wifiCaps.supports5Ghz) "Yes" else "2.4GHz"}")
+                    }
+                }
                 Text(
-                    text = "Connect an iPhone or Android phone via USB once USB Host & JNI are wired up.",
+                    text = "$usbSummary · $wirelessSummary",
                     color = Color(0xFF94A3B8),
-                    fontSize = 13.sp
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
-            Text(
-                text = "v0.1.0",
-                color = Color(0xFF64748B),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium
-            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                val unpermitted = uiState.usbDevices.firstOrNull {
+                    !it.hasPermission && it.role != DetectedUsbRole.UNKNOWN
+                } ?: uiState.usbDevices.firstOrNull { !it.hasPermission }
+                if (unpermitted != null) {
+                    Button(
+                        onClick = { onRequestUsbPermission(unpermitted) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
+                    ) {
+                        Text("Grant USB", fontSize = 12.sp, color = Color.White)
+                    }
+                }
+                OutlinedButton(onClick = onRefreshDevices) {
+                    Text("Scan USB/BT", fontSize = 12.sp, color = Color(0xFFE2E8F0))
+                }
+            }
         }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ReceiverTile(
+private fun ReceiverCard(
     title: String,
     subtitle: String,
     badge: String,
     accentColor: Color,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit
+    primaryActionLabel: String,
+    onPrimaryAction: () -> Unit,
+    secondaryActions: List<Pair<String, () -> Unit>>
 ) {
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(28.dp))
+            .clip(RoundedCornerShape(24.dp))
             .background(Color(0xFF141821))
-            .border(1.5.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(28.dp))
-            .clickable(onClick = onClick)
-            .padding(28.dp)
+            .border(1.5.dp, accentColor.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+            .clickable(onClick = onPrimaryAction)
+            .padding(18.dp)
     ) {
         Column(
             modifier = Modifier.fillMaxSize(),
-            verticalArrangement = Arrangement.SpaceBetween
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Surface(
-                shape = RoundedCornerShape(999.dp),
-                color = accentColor.copy(alpha = 0.18f)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text(
-                    text = badge,
-                    color = accentColor,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                )
-            }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = accentColor.copy(alpha = 0.18f)
+                ) {
+                    Text(
+                        text = badge,
+                        color = accentColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    )
+                }
 
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     text = title,
                     color = Color.White,
-                    fontSize = 28.sp,
-                    fontWeight = FontWeight.Bold
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
+
                 Text(
                     text = subtitle,
                     color = Color(0xFF94A3B8),
-                    fontSize = 15.sp
+                    fontSize = 13.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
                 )
+            }
+
+            // Always pinned inside card bounds; wraps cleanly if needed without clipping.
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onPrimaryAction,
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accentColor,
+                        contentColor = Color.White
+                    )
+                ) {
+                    Text(
+                        text = primaryActionLabel,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                }
+
+                secondaryActions.forEach { (label, action) ->
+                    OutlinedButton(
+                        onClick = action,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 13.sp,
+                            color = Color.White,
+                            maxLines = 1,
+                            softWrap = false
+                        )
+                    }
+                }
             }
         }
     }
@@ -191,21 +376,16 @@ private fun StatusPill(label: String, dotColor: Color) {
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(Color(0xFF141821))
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(10.dp)
+                .size(8.dp)
                 .clip(CircleShape)
                 .background(dotColor)
         )
-        Text(
-            text = label,
-            color = Color(0xFFE2E8F0),
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Medium
-        )
+        Text(text = label, color = Color(0xFFE2E8F0), fontSize = 12.sp)
     }
 }

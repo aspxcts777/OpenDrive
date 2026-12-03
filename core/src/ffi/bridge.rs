@@ -1,5 +1,10 @@
 #[cxx::bridge]
 mod ffi {
-    // Add shared Rust/C++ types and function declarations here.
-    // Keep protocol implementation details behind adapter interfaces.
+    extern "Rust" {
+        fn opendrive_core_version() -> &'static str;
+    }
+}
+
+pub fn opendrive_core_version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
 }

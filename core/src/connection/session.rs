@@ -137,6 +137,33 @@ impl SessionManager {
         &self.state
     }
 
+    pub fn state_code(&self) -> i32 {
+        match &self.state {
+            SessionState::Disconnected => 0,
+            SessionState::DeviceDetected(_) => 1,
+            SessionState::Connecting(_) => 2,
+            SessionState::Connected(_) => 3,
+            SessionState::Failed { .. } => 4,
+        }
+    }
+
+    pub fn active_connection(&self) -> Option<ConnectionInfo> {
+        match &self.state {
+            SessionState::Disconnected => None,
+            SessionState::DeviceDetected(info)
+            | SessionState::Connecting(info)
+            | SessionState::Connected(info) => Some(*info),
+            SessionState::Failed { connection, .. } => Some(*connection),
+        }
+    }
+
+    pub fn last_failure_reason(&self) -> Option<&str> {
+        match &self.state {
+            SessionState::Failed { reason, .. } => Some(reason.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn handle_event(&mut self, event: SessionEvent) -> Result<(), TransitionError> {
         let next_state = transition(&self.state, event)?;
         self.state = next_state;

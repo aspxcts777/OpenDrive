@@ -1,0 +1,249 @@
+package com.opendrive.androidauto
+
+import android.media.MediaCodec
+import android.media.MediaFormat
+import android.os.Handler
+import android.os.HandlerThread
+import android.view.Surface
+import com.andrerinas.openheadunit.aap.AapMessageFraming
+import com.andrerinas.openheadunit.utils.AppLog
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
+
+/**
+ * Hardware MediaCodec H.264/H.265 video decoder targeting an Android [Surface].
+ * Reassembles fragmented AAP video frames, caches SPS/PPS/VPS codec config, and renders
+ * decoded pictures directly onto the attached surface.
+ */
+class AndroidAutoVideoRenderer(
+    private val onDimensionsChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
+    private val onFrameRendered: () -> Unit = {}
+) {
+    private data class QueuedUnit(
+        val isConfig: Boolean,
+        val bytes: ByteArray,
+        val ptsUs: Long
+    )
+
+    private val lock = Any()
+    private val fragmentBuffer = ByteArrayOutputStream(256 * 1024)
+    private val queue = LinkedBlockingQueue<QueuedUnit>(48)
+
+    @Volatile private var running = false
+    @Volatile private var surface: Surface? = null
+    @Volatile private var codecType: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264
+    @Volatile private var configuredWidth: Int = 1280
+    @Volatile private var configuredHeight: Int = 720
+    @Volatile private var csd: ByteArray? = null
+
+    private var workerThread: HandlerThread? = null
+    private var workerHandler: Handler? = null
+    private var decoder: MediaCodec? = null
+    private var decoderConfigured = false
+
+    fun start(codec: AndroidAutoVideoCodec, width: Int, height: Int) {
+        synchronized(lock) {
+            stopLocked()
+            codecType = codec
+            configuredWidth = width.coerceAtLeast(320)
+            configuredHeight = height.coerceAtLeast(240)
+            running = true
+            val thread = HandlerThread("OpenDrive-AA-Video").apply { start() }
+            workerThread = thread
+            workerHandler = Handler(thread.looper)
+            workerHandler?.post(::decodeLoop)
+        }
+    }
+
+    fun setSurface(newSurface: Surface?) {
+        synchronized(lock) {
+            surface = newSurface
+            if (newSurface != null && running) {
+                workerHandler?.post {
+                    synchronized(lock) {
+                        reconfigureDecoderLocked()
+                    }
+                }
+            } else if (newSurface == null) {
+                workerHandler?.post {
+                    synchronized(lock) {
+                        releaseDecoderLocked()
+                    }
+                }
+            }
+        }
+    }
+
+    fun submitFragment(flags: Int, isCodecConfig: Boolean, data: ByteArray, offset: Int, size: Int) {
+        if (!running) return
+        val isFirst = AapMessageFraming.carriesMessageType(flags)
+        val isLast = AapMessageFraming.isLast(flags)
+        if (isFirst) {
+            fragmentBuffer.reset()
+        }
+        if (size > offset) {
+            fragmentBuffer.write(data, offset, size - offset)
+        }
+        if (!isLast) return
+
+        val assembled = fragmentBuffer.toByteArray()
+        fragmentBuffer.reset()
+        if (assembled.isEmpty()) return
+
+        if (isCodecConfig) {
+            csd = assembled
+            queue.offer(QueuedUnit(isConfig = true, bytes = assembled, ptsUs = 0L))
+        } else {
+            // AAP MEDIA_MESSAGE_DATA carries an 8-byte presentation timestamp prefix.
+            if (assembled.size <= 8) return
+            val ptsUs = readBe64(assembled, 0)
+            val nalPayload = assembled.copyOfRange(8, assembled.size)
+            while (queue.remainingCapacity() == 0 && running) {
+                val dropped = queue.peek()
+                if (dropped != null && !dropped.isConfig) {
+                    queue.poll()
+                } else {
+                    break
+                }
+            }
+            queue.offer(QueuedUnit(isConfig = false, bytes = nalPayload, ptsUs = ptsUs))
+        }
+    }
+
+    fun stop() {
+        synchronized(lock) {
+            stopLocked()
+        }
+    }
+
+    private fun stopLocked() {
+        running = false
+        queue.clear()
+        fragmentBuffer.reset()
+        csd = null
+        val thread = workerThread
+        workerThread = null
+        workerHandler = null
+        releaseDecoderLocked()
+        thread?.quitSafely()
+    }
+
+    private fun decodeLoop() {
+        val info = MediaCodec.BufferInfo()
+        while (running) {
+            val item = try {
+                queue.poll(25, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                break
+            }
+
+            if (item != null) {
+                if (item.isConfig) {
+                    synchronized(lock) {
+                        csd = item.bytes
+                        reconfigureDecoderLocked()
+                    }
+                } else {
+                    val codec = synchronized(lock) {
+                        if (!decoderConfigured && surface != null) {
+                            reconfigureDecoderLocked()
+                        }
+                        decoder
+                    }
+                    if (codec != null) {
+                        feedInput(codec, item.bytes, item.ptsUs)
+                    }
+                }
+            }
+
+            val active = synchronized(lock) { decoder }
+            if (active != null) {
+                drainOutput(active, info)
+            }
+        }
+    }
+
+    private fun reconfigureDecoderLocked() {
+        val targetSurface = surface ?: return
+        releaseDecoderLocked()
+        val mime = when (codecType) {
+            AndroidAutoVideoCodec.H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            AndroidAutoVideoCodec.H265 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+        }
+        runCatching {
+            val codec = MediaCodec.createDecoderByType(mime)
+            val format = MediaFormat.createVideoFormat(mime, configuredWidth, configuredHeight).apply {
+                csd?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+            codec.configure(format, targetSurface, null, 0)
+            codec.start()
+            decoder = codec
+            decoderConfigured = true
+            AppLog.i("AndroidAutoVideoRenderer: started $mime ${configuredWidth}x${configuredHeight}")
+        }.onFailure { err ->
+            AppLog.e("AndroidAutoVideoRenderer: failed to configure MediaCodec", err)
+            releaseDecoderLocked()
+        }
+    }
+
+    private fun releaseDecoderLocked() {
+        decoderConfigured = false
+        val codec = decoder ?: return
+        decoder = null
+        runCatching { codec.stop() }
+        runCatching { codec.release() }
+    }
+
+    private fun feedInput(codec: MediaCodec, bytes: ByteArray, ptsUs: Long) {
+        runCatching {
+            val idx = codec.dequeueInputBuffer(10_000L)
+            if (idx >= 0) {
+                val buf = codec.getInputBuffer(idx) ?: return
+                buf.clear()
+                if (bytes.size <= buf.capacity()) {
+                    buf.put(bytes)
+                    codec.queueInputBuffer(idx, 0, bytes.size, ptsUs, 0)
+                } else {
+                    codec.queueInputBuffer(idx, 0, 0, ptsUs, 0)
+                }
+            }
+        }.onFailure { err ->
+            AppLog.w("AndroidAutoVideoRenderer: input queue error: ${err.message}")
+        }
+    }
+
+    private fun drainOutput(codec: MediaCodec, info: MediaCodec.BufferInfo) {
+        runCatching {
+            var idx = codec.dequeueOutputBuffer(info, 0L)
+            while (idx >= 0 || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    val fmt = codec.outputFormat
+                    val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    if (w > 0 && h > 0) {
+                        configuredWidth = w
+                        configuredHeight = h
+                        onDimensionsChanged(w, h)
+                    }
+                } else if (idx >= 0) {
+                    codec.releaseOutputBuffer(idx, true)
+                    onFrameRendered()
+                }
+                idx = codec.dequeueOutputBuffer(info, 0L)
+            }
+        }.onFailure { err ->
+            AppLog.w("AndroidAutoVideoRenderer: output drain error: ${err.message}")
+        }
+    }
+
+    private fun readBe64(buf: ByteArray, offset: Int): Long {
+        var v = 0L
+        for (i in 0 until 8) {
+            v = (v shl 8) or (buf[offset + i].toLong() and 0xFFL)
+        }
+        return v
+    }
+}

@@ -1,0 +1,709 @@
+package com.opendrive.androidauto
+
+import android.content.Context
+import android.media.AudioManager
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.SystemClock
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.Surface
+import com.andrerinas.openheadunit.aap.AapMessage
+import com.andrerinas.openheadunit.aap.AapSessionCodec
+import com.andrerinas.openheadunit.aap.AapSslContext
+import com.andrerinas.openheadunit.aap.protocol.Channel
+import com.andrerinas.openheadunit.aap.protocol.MicCaptureFormat
+import com.andrerinas.openheadunit.aap.protocol.messages.DrivingStatusEvent
+import com.andrerinas.openheadunit.aap.protocol.messages.KeyCodeEvent
+import com.andrerinas.openheadunit.aap.protocol.messages.MediaAck
+import com.andrerinas.openheadunit.aap.protocol.messages.Messages
+import com.andrerinas.openheadunit.aap.protocol.messages.MicrophoneResponse
+import com.andrerinas.openheadunit.aap.protocol.messages.NightModeEvent
+import com.andrerinas.openheadunit.aap.protocol.messages.TouchEvent
+import com.andrerinas.openheadunit.aap.protocol.messages.VideoFocusEvent
+import com.andrerinas.openheadunit.aap.protocol.proto.Bluetooth
+import com.andrerinas.openheadunit.aap.protocol.proto.Common
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
+import com.andrerinas.openheadunit.aap.protocol.proto.Input
+import com.andrerinas.openheadunit.aap.protocol.proto.Media
+import com.andrerinas.openheadunit.aap.protocol.proto.Sensors
+import com.andrerinas.openheadunit.connection.projection.ProjectionConnection
+import com.andrerinas.openheadunit.utils.AppLog
+import java.io.Closeable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
+
+/**
+ * Runs a complete Android Auto Protocol (AAP) session over a connected [ProjectionConnection]
+ * (USB AOA or Wi-Fi TCP socket).
+ */
+class AndroidAutoProtocolRunner(
+    private val context: Context,
+    private val connection: ProjectionConnection,
+    private val config: AndroidAutoAdapterConfig,
+    private val onStage: (stageCode: Int, statusText: String, detail: String) -> Unit,
+    private val onVideoDimensions: (width: Int, height: Int) -> Unit,
+    private val onDisconnected: (reason: String?) -> Unit
+) : Closeable {
+
+    private val running = AtomicBoolean(false)
+    private val mediaSessionIds = ConcurrentHashMap<Int, Int>()
+    private val micSessionCounter = AtomicInteger(1)
+    @Volatile private var activeMicSessionId: Int = 0
+    @Volatile private var nightModeEnabled: Boolean = config.nightMode
+
+    private val audioPipeline = AndroidAutoAudioPipeline(context, config.audioFocusEnabled)
+    private val videoRenderer = AndroidAutoVideoRenderer(
+        onDimensionsChanged = onVideoDimensions
+    )
+
+    private var sendThread: HandlerThread? = null
+    private var sendHandler: Handler? = null
+    private var pollThread: Thread? = null
+    private var codec: AapSessionCodec? = null
+    @Volatile private var lastPointer: Triple<Int, Int, Int>? = null
+
+    private val keepaliveRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get()) return
+            val ping = Control.PingRequest.newBuilder()
+                .setTimestamp(SystemClock.elapsedRealtime())
+                .build()
+            enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE, ping))
+            sendHandler?.postDelayed(this, 5_000L)
+        }
+    }
+
+    fun start(surface: Surface?) {
+        if (!running.compareAndSet(false, true)) return
+        videoRenderer.setSurface(surface)
+        videoRenderer.start(config.codec, config.resolution.width, config.resolution.height)
+
+        val sThread = HandlerThread("OpenDrive-AA-Send").apply { start() }
+        sendThread = sThread
+        sendHandler = Handler(sThread.looper)
+
+        pollThread = Thread({
+            runSessionLoop()
+        }, "OpenDrive-AA-Poll").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun attachSurface(surface: Surface?) {
+        videoRenderer.setSurface(surface)
+    }
+
+    fun dispatchTouch(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean {
+        if (!running.get() || viewWidth <= 0 || viewHeight <= 0) return false
+        val action = TouchEvent.motionEventToAction(event) ?: return false
+        val pointerData = (0 until event.pointerCount).map { idx ->
+            val x = ((event.getX(idx) / viewWidth.toFloat()) * config.resolution.width)
+                .roundToInt()
+                .coerceIn(0, config.resolution.width)
+            val y = ((event.getY(idx) / viewHeight.toFloat()) * config.resolution.height)
+                .roundToInt()
+                .coerceIn(0, config.resolution.height)
+            Triple(event.getPointerId(idx), x, y)
+        }
+        if (pointerData.isEmpty()) return false
+        lastPointer = pointerData.first()
+        return enqueueSend(TouchEvent(SystemClock.uptimeMillis(), action, event.actionIndex, pointerData))
+    }
+
+    fun cancelTouch() {
+        val ptr = lastPointer ?: return
+        lastPointer = null
+        if (!running.get()) return
+        enqueueSend(
+            TouchEvent(
+                SystemClock.uptimeMillis(),
+                Input.TouchEvent.PointerAction.TOUCH_ACTION_UP,
+                0,
+                listOf(ptr)
+            )
+        )
+    }
+
+    fun dispatchKeyCode(androidKeyCode: Int, isDown: Boolean): Boolean {
+        if (!running.get()) return false
+        return enqueueSend(KeyCodeEvent(SystemClock.uptimeMillis(), androidKeyCode, isDown))
+    }
+
+    fun setNightMode(night: Boolean) {
+        nightModeEnabled = night
+        if (running.get()) {
+            enqueueSend(NightModeEvent(night))
+        }
+    }
+
+    override fun close() {
+        if (!running.compareAndSet(true, false)) return
+        sendHandler?.removeCallbacksAndMessages(null)
+        // Best-effort ByeBye off the calling thread so main-thread callers never hit NetworkOnMainThreadException.
+        enqueueSend(
+            AapMessage(
+                Channel.ID_CTR,
+                Control.ControlMsgType.MESSAGE_BYEBYE_REQUEST_VALUE,
+                Control.ByeByeRequest.newBuilder()
+                    .setReason(Control.ByeByeReason.USER_SELECTION)
+                    .build()
+            )
+        )
+        codec?.retire()
+        connection.disconnect()
+        audioPipeline.stopAll()
+        videoRenderer.stop()
+        sendThread?.quitSafely()
+        sendThread = null
+        sendHandler = null
+    }
+
+    fun awaitStopped(timeoutMillis: Long) {
+        val thread = pollThread ?: return
+        runCatching { thread.join(timeoutMillis) }
+    }
+
+    private fun runSessionLoop() {
+        var disconnectReason: String? = null
+        try {
+            onStage(AndroidAutoCoreStage.VERSION_NEGOTIATION, "GAL Version Negotiation", "Negotiating AAP version")
+            val keyManager = AndroidAutoKeyStore.loadKeyManager(context, config.clientCertUri, config.clientKeyUri)
+            val ssl = AapSslContext(keyManager)
+            val sessionCodec = AapSessionCodec(connection, ssl) {
+                running.set(false)
+            }
+            codec = sessionCodec
+
+            onStage(AndroidAutoCoreStage.TLS_HANDSHAKE, "AAP TLS Handshake", "Establishing encrypted channel")
+            val version = sessionCodec.performHandshake(1, 6) { !running.get() }
+            if (version == null) {
+                disconnectReason = "AAP handshake failed (${sessionCodec.lastFailure})"
+                return
+            }
+
+            onStage(
+                AndroidAutoCoreStage.SERVICE_DISCOVERY,
+                "Service Discovery",
+                "GAL ${version.major}.${version.minor} connected"
+            )
+            sendHandler?.postDelayed(keepaliveRunnable, 5_000L)
+
+            while (running.get() && connection.isConnected) {
+                val ok = sessionCodec.pollMessages(::handleDecodedMessage)
+                if (!ok) {
+                    if (running.get()) {
+                        disconnectReason = "Transport closed"
+                    }
+                    break
+                }
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                AppLog.e("AndroidAutoProtocolRunner: session error", e)
+                disconnectReason = e.message ?: "AAP session failure"
+            }
+        } finally {
+            running.set(false)
+            sendHandler?.removeCallbacksAndMessages(null)
+            codec?.retire()
+            connection.disconnect()
+            audioPipeline.stopAll()
+            videoRenderer.stop()
+            sendThread?.quitSafely()
+            onDisconnected(disconnectReason)
+        }
+    }
+
+    private fun handleDecodedMessage(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.channel) {
+            Channel.ID_CTR -> handleControlMessage(msg)
+            Channel.ID_VID -> handleVideoChannel(msg)
+            Channel.ID_AUD, Channel.ID_AU1, Channel.ID_AU2 -> handleAudioChannel(msg)
+            Channel.ID_MIC -> handleMicChannel(msg)
+            Channel.ID_INP -> handleInputChannel(msg)
+            Channel.ID_SEN -> handleSensorChannel(msg)
+            Channel.ID_BTH -> handleBluetoothChannel(msg)
+            else -> handleGenericChannelOpenOrControl(msg)
+        }
+    }
+
+    private fun handleGenericChannelOpenOrControl(msg: AapSessionCodec.DecodedMessage) {
+        if (msg.type == Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE) {
+            sendChannelOpenResponse(msg.channel)
+        }
+    }
+
+    private fun handleControlMessage(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_REQUEST_VALUE -> {
+                val req = msg.parse(Control.ServiceDiscoveryRequest.newBuilder()).build()
+                AppLog.i("AndroidAutoProtocolRunner: ServiceDiscoveryRequest from ${req.phoneName}")
+                onStage(AndroidAutoCoreStage.CHANNEL_SETUP, "Opening AAP Channels", req.phoneName)
+                enqueueSend(
+                    AapMessage(
+                        Channel.ID_CTR,
+                        Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_RESPONSE_VALUE,
+                        buildServiceDiscoveryResponse()
+                    )
+                )
+            }
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> {
+                val openReq = msg.parse(Control.ChannelOpenRequest.newBuilder()).build()
+                sendChannelOpenResponse(openReq.serviceId)
+            }
+            Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE -> {
+                val ping = msg.parse(Control.PingRequest.newBuilder()).build()
+                val resp = Control.PingResponse.newBuilder().setTimestamp(ping.timestamp).build()
+                enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_PING_RESPONSE_VALUE, resp))
+            }
+            Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
+                val req = msg.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
+                val state = when (req.request) {
+                    Control.AudioFocusRequestNotification.AudioFocusRequestType.RELEASE ->
+                        Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS
+                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT,
+                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT_MAY_DUCK ->
+                        Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT
+                    else -> Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN
+                }
+                if (state == Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS) {
+                    audioPipeline.abandonAudioFocus()
+                } else {
+                    audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN)
+                }
+                val notif = Control.AudioFocusNotification.newBuilder()
+                    .setFocusState(state)
+                    .setUnsolicited(false)
+                    .build()
+                enqueueSend(
+                    AapMessage(
+                        Channel.ID_CTR,
+                        Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_NOTIFICATION_VALUE,
+                        notif
+                    )
+                )
+            }
+            Control.ControlMsgType.MESSAGE_NAV_FOCUS_REQUEST_VALUE -> {
+                val notif = Control.NavFocusNotification.newBuilder()
+                    .setFocusType(Control.NavFocusType.NAV_FOCUS_PROJECTED)
+                    .build()
+                enqueueSend(
+                    AapMessage(
+                        Channel.ID_CTR,
+                        Control.ControlMsgType.MESSAGE_NAV_FOCUS_NOTIFICATION_VALUE,
+                        notif
+                    )
+                )
+            }
+            Control.ControlMsgType.MESSAGE_BYEBYE_REQUEST_VALUE -> {
+                val resp = Control.ByeByeResponse.newBuilder().build()
+                enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE, resp))
+                running.set(false)
+            }
+        }
+    }
+
+    private fun handleVideoChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_VID)
+            Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
+                val cfg = Media.Config.newBuilder()
+                    .setStatus(Media.Config.ConfigStatus.STATUS_READY)
+                    .setMaxUnacked(if (connection.type == ProjectionConnection.Type.WIFI) 4 else 2)
+                    .addConfigurationIndices(0)
+                    .build()
+                enqueueSend(AapMessage(Channel.ID_VID, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
+                enqueueSend(VideoFocusEvent(gain = true, unsolicited = true, channel = Channel.ID_VID))
+            }
+            Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
+                val start = msg.parse(Media.Start.newBuilder()).build()
+                mediaSessionIds[Channel.ID_VID] = start.sessionId
+                onStage(
+                    AndroidAutoCoreStage.STREAMING,
+                    "Android Auto Active",
+                    "${config.resolution.width}x${config.resolution.height}@${config.fps}"
+                )
+            }
+            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
+                mediaSessionIds.remove(Channel.ID_VID)
+            }
+            Media.MsgType.MEDIA_MESSAGE_CODEC_CONFIG_VALUE -> {
+                videoRenderer.submitFragment(msg.flags, isCodecConfig = true, msg.data, msg.dataOffset, msg.size)
+            }
+            Media.MsgType.MEDIA_MESSAGE_DATA_VALUE -> {
+                videoRenderer.submitFragment(msg.flags, isCodecConfig = false, msg.data, msg.dataOffset, msg.size)
+                val sid = mediaSessionIds[Channel.ID_VID]
+                if (sid != null && (msg.flags and 0x02) != 0) {
+                    enqueueSend(MediaAck(Channel.ID_VID, sid))
+                }
+            }
+            Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
+                val req = msg.parse(Media.VideoFocusRequestNotification.newBuilder()).build()
+                val gain = req.mode != Media.VideoFocusMode.VIDEO_FOCUS_NATIVE
+                enqueueSend(VideoFocusEvent(gain = gain, unsolicited = false, channel = Channel.ID_VID))
+                if (!gain) {
+                    running.set(false)
+                }
+            }
+        }
+    }
+
+    private fun handleAudioChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(msg.channel)
+            Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
+                val cfg = Media.Config.newBuilder()
+                    .setStatus(Media.Config.ConfigStatus.STATUS_READY)
+                    .setMaxUnacked(16)
+                    .addConfigurationIndices(0)
+                    .build()
+                enqueueSend(AapMessage(msg.channel, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
+                audioPipeline.startTrack(msg.channel)
+            }
+            Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
+                val start = msg.parse(Media.Start.newBuilder()).build()
+                mediaSessionIds[msg.channel] = start.sessionId
+                audioPipeline.startTrack(msg.channel)
+                if (msg.channel == Channel.ID_AUD) {
+                    audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN)
+                }
+            }
+            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
+                mediaSessionIds.remove(msg.channel)
+                audioPipeline.stopTrack(msg.channel)
+            }
+            Media.MsgType.MEDIA_MESSAGE_DATA_VALUE -> {
+                // Skip 8-byte timestamp prefix if present.
+                val pcmOffset = if (msg.size - msg.dataOffset > 8) msg.dataOffset + 8 else msg.dataOffset
+                val pcmLen = msg.size - pcmOffset
+                if (pcmLen > 0) {
+                    audioPipeline.writePcm(msg.channel, msg.data, pcmOffset, pcmLen)
+                }
+                val sid = mediaSessionIds[msg.channel]
+                if (sid != null) {
+                    enqueueSend(MediaAck(msg.channel, sid))
+                }
+            }
+        }
+    }
+
+    private fun handleMicChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_MIC)
+            Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
+                val cfg = Media.Config.newBuilder()
+                    .setStatus(Media.Config.ConfigStatus.STATUS_READY)
+                    .setMaxUnacked(4)
+                    .addConfigurationIndices(0)
+                    .build()
+                enqueueSend(AapMessage(Channel.ID_MIC, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
+            }
+            Media.MsgType.MEDIA_MESSAGE_MICROPHONE_REQUEST_VALUE -> {
+                val req = msg.parse(Media.MicrophoneRequest.newBuilder()).build()
+                if (req.open && config.microphoneEnabled) {
+                    val sid = micSessionCounter.getAndIncrement()
+                    activeMicSessionId = sid
+                    enqueueSend(MicrophoneResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE, sid))
+                    audioPipeline.startMicrophone { tsUs, pcm, len ->
+                        val payload = ByteArray(8 + len)
+                        for (i in 0 until 8) {
+                            payload[i] = ((tsUs ushr ((7 - i) * 8)) and 0xFF).toByte()
+                        }
+                        pcm.copyInto(payload, 8, 0, len)
+                        val frame = Messages.createRawMessage(
+                            Channel.ID_MIC,
+                            0x0b,
+                            Media.MsgType.MEDIA_MESSAGE_DATA_VALUE,
+                            payload
+                        )
+                        enqueueSend(
+                            AapMessage(
+                                Channel.ID_MIC,
+                                0x0b,
+                                Media.MsgType.MEDIA_MESSAGE_DATA_VALUE,
+                                6,
+                                frame.size,
+                                frame
+                            )
+                        )
+                    }
+                } else {
+                    val sid = activeMicSessionId
+                    activeMicSessionId = 0
+                    audioPipeline.stopMicrophone()
+                    enqueueSend(MicrophoneResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE, sid))
+                }
+            }
+        }
+    }
+
+    private fun handleInputChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_INP)
+            Input.MsgType.BINDINGREQUEST_VALUE -> {
+                val resp = Input.BindingResponse.newBuilder()
+                    .setStatus(Common.MessageStatus.STATUS_SUCCESS)
+                    .build()
+                enqueueSend(AapMessage(Channel.ID_INP, Input.MsgType.BINDINGRESPONSE_VALUE, resp))
+            }
+        }
+    }
+
+    private fun handleSensorChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_SEN)
+            Sensors.SensorsMsgType.SENSOR_STARTREQUEST_VALUE -> {
+                val req = msg.parse(Sensors.SensorRequest.newBuilder()).build()
+                val resp = Sensors.SensorResponse.newBuilder()
+                    .setStatus(Common.MessageStatus.STATUS_SUCCESS)
+                    .build()
+                enqueueSend(AapMessage(Channel.ID_SEN, Sensors.SensorsMsgType.SENSOR_STARTRESPONSE_VALUE, resp))
+                when (req.type) {
+                    Sensors.SensorType.DRIVING_STATUS ->
+                        enqueueSend(DrivingStatusEvent(Sensors.SensorBatch.DrivingStatusData.Status.UNRESTRICTED))
+                    Sensors.SensorType.NIGHT ->
+                        enqueueSend(NightModeEvent(nightModeEnabled))
+                    else -> Unit
+                }
+            }
+        }
+    }
+
+    private fun handleBluetoothChannel(msg: AapSessionCodec.DecodedMessage) {
+        when (msg.type) {
+            Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_BTH)
+            0x8001 -> {
+                val resp = Bluetooth.BluetoothPairingResponse.newBuilder()
+                    .setStatus(Common.MessageStatus.STATUS_SUCCESS)
+                    .setAlreadyPaired(true)
+                    .build()
+                enqueueSend(
+                    AapMessage(
+                        Channel.ID_BTH,
+                        0x8002,
+                        resp
+                    )
+                )
+            }
+        }
+    }
+
+    private fun sendChannelOpenResponse(channelId: Int) {
+        val resp = Control.ChannelOpenResponse.newBuilder()
+            .setStatus(Common.MessageStatus.STATUS_SUCCESS)
+            .build()
+        enqueueSend(AapMessage(channelId, Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_RESPONSE_VALUE, resp))
+    }
+
+    private fun enqueueSend(message: AapMessage): Boolean {
+        val h = sendHandler ?: return false
+        if (!running.get()) return false
+        return h.post {
+            if (running.get()) {
+                codec?.send(message)
+            }
+        }
+    }
+
+    private fun buildServiceDiscoveryResponse(): Control.ServiceDiscoveryResponse {
+        val resEnum = when (config.resolution) {
+            AndroidAutoResolution.RES_800x480 ->
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
+            AndroidAutoResolution.RES_1280x720 ->
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
+            AndroidAutoResolution.RES_1920x1080 ->
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1920x1080
+        }
+        val fpsEnum = if (config.fps <= 30) {
+            Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._30
+        } else {
+            Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._60
+        }
+        val videoCodec = if (config.codec == AndroidAutoVideoCodec.H265) {
+            Media.MediaCodecType.MEDIA_CODEC_VIDEO_H265
+        } else {
+            Media.MediaCodecType.MEDIA_CODEC_VIDEO_H264_BP
+        }
+
+        val services = mutableListOf<Control.Service>()
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_SEN)
+            .setSensorSourceService(
+                Control.Service.SensorSourceService.newBuilder()
+                    .addSensors(
+                        Control.Service.SensorSourceService.Sensor.newBuilder()
+                            .setType(Sensors.SensorType.DRIVING_STATUS)
+                    )
+                    .addSensors(
+                        Control.Service.SensorSourceService.Sensor.newBuilder()
+                            .setType(Sensors.SensorType.NIGHT)
+                    )
+                    .build()
+            )
+            .build()
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_VID)
+            .setMediaSinkService(
+                Control.Service.MediaSinkService.newBuilder()
+                    .setAvailableType(videoCodec)
+                    .setAudioType(Media.AudioStreamType.NONE)
+                    .setAvailableWhileInCall(true)
+                    .addVideoConfigs(
+                        Control.Service.MediaSinkService.VideoConfiguration.newBuilder()
+                            .setCodecResolution(resEnum)
+                            .setFrameRate(fpsEnum)
+                            .setDensity(config.densityDpi)
+                            .setPixelAspectRatioE4(10000)
+                            .setMarginWidth(0)
+                            .setMarginHeight(0)
+                            .setVideoCodecType(videoCodec)
+                            .build()
+                    )
+                    .build()
+            )
+            .build()
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_INP)
+            .setInputSourceService(
+                Control.Service.InputSourceService.newBuilder()
+                    .setTouchscreen(
+                        Control.Service.InputSourceService.TouchConfig.newBuilder()
+                            .setWidth(config.resolution.width)
+                            .setHeight(config.resolution.height)
+                            .build()
+                    )
+                    .addAllKeycodesSupported(
+                        listOf(
+                            KeyEvent.KEYCODE_HOME,
+                            KeyEvent.KEYCODE_BACK,
+                            KeyEvent.KEYCODE_CALL,
+                            KeyEvent.KEYCODE_ENDCALL,
+                            KeyEvent.KEYCODE_DPAD_UP,
+                            KeyEvent.KEYCODE_DPAD_DOWN,
+                            KeyEvent.KEYCODE_DPAD_LEFT,
+                            KeyEvent.KEYCODE_DPAD_RIGHT,
+                            KeyEvent.KEYCODE_DPAD_CENTER,
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                            KeyEvent.KEYCODE_MEDIA_NEXT,
+                            KeyEvent.KEYCODE_MEDIA_PREVIOUS
+                        )
+                    )
+                    .build()
+            )
+            .build()
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_AU2)
+            .setMediaSinkService(
+                Control.Service.MediaSinkService.newBuilder()
+                    .setAvailableType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                    .setAudioType(Media.AudioStreamType.SYSTEM)
+                    .addAudioConfigs(
+                        Media.AudioConfiguration.newBuilder()
+                            .setSampleRate(16000)
+                            .setNumberOfBits(16)
+                            .setNumberOfChannels(1)
+                            .build()
+                    )
+                    .build()
+            )
+            .build()
+
+        if (config.audioSinkEnabled) {
+            services += Control.Service.newBuilder()
+                .setId(Channel.ID_AU1)
+                .setMediaSinkService(
+                    Control.Service.MediaSinkService.newBuilder()
+                        .setAvailableType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                        .setAudioType(Media.AudioStreamType.SPEECH)
+                        .addAudioConfigs(
+                            Media.AudioConfiguration.newBuilder()
+                                .setSampleRate(16000)
+                                .setNumberOfBits(16)
+                                .setNumberOfChannels(1)
+                                .build()
+                        )
+                        .build()
+                )
+                .build()
+
+            services += Control.Service.newBuilder()
+                .setId(Channel.ID_AUD)
+                .setMediaSinkService(
+                    Control.Service.MediaSinkService.newBuilder()
+                        .setAvailableType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                        .setAudioType(Media.AudioStreamType.MEDIA)
+                        .addAudioConfigs(
+                            Media.AudioConfiguration.newBuilder()
+                                .setSampleRate(48000)
+                                .setNumberOfBits(16)
+                                .setNumberOfChannels(2)
+                                .build()
+                        )
+                        .build()
+                )
+                .build()
+        }
+
+        if (config.microphoneEnabled) {
+            services += Control.Service.newBuilder()
+                .setId(Channel.ID_MIC)
+                .setMediaSourceService(
+                    Control.Service.MediaSourceService.newBuilder()
+                        .setType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                        .setAudioConfig(
+                            Media.AudioConfiguration.newBuilder()
+                                .setSampleRate(MicCaptureFormat.SAMPLE_RATE_HZ)
+                                .setNumberOfBits(MicCaptureFormat.BITS)
+                                .setNumberOfChannels(MicCaptureFormat.CHANNELS)
+                                .build()
+                        )
+                        .build()
+                )
+                .build()
+        }
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_MPB)
+            .setMediaPlaybackService(Control.Service.MediaPlaybackStatusService.newBuilder().build())
+            .build()
+
+        return Control.ServiceDiscoveryResponse.newBuilder()
+            .setMake(config.vehicleMake)
+            .setModel(config.vehicleModel)
+            .setYear(config.vehicleYear)
+            .setVehicleId("opendrive-01")
+            .setHeadUnitMake(config.headUnitMake)
+            .setHeadUnitModel(config.headUnitModel)
+            .setHeadUnitSoftwareBuild("1")
+            .setHeadUnitSoftwareVersion("0.1.0")
+            .setDriverPosition(
+                if (config.rightHandDrive) Control.DriverPosition.DRIVER_POSITION_RIGHT
+                else Control.DriverPosition.DRIVER_POSITION_LEFT
+            )
+            .setCanPlayNativeMediaDuringVr(false)
+            .setDisplayName(config.headUnitModel.ifBlank { config.vehicleMake.ifBlank { "OpenDrive" } })
+            .setHeadunitInfo(
+                Common.HeadUnitInfo.newBuilder()
+                    .setMake(config.vehicleMake)
+                    .setModel(config.vehicleModel)
+                    .setYear(config.vehicleYear)
+                    .setVehicleId("opendrive-01")
+                    .setHeadUnitMake(config.headUnitMake)
+                    .setHeadUnitModel(config.headUnitModel)
+                    .setHeadUnitSoftwareBuild("1")
+                    .setHeadUnitSoftwareVersion("0.1.0")
+                    .setVehicleType(1)
+                    .build()
+            )
+            .addAllServices(services)
+            .build()
+    }
+}

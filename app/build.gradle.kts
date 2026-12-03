@@ -41,9 +41,16 @@ android {
             useLegacyPackaging = false
         }
     }
+
+    lint {
+        abortOnError = false
+    }
 }
 
 dependencies {
+    implementation(project(":carplay-adapter"))
+    implementation(project(":android-auto-adapter"))
+
     val composeBom = platform("androidx.compose:compose-bom:2026.04.01")
     implementation(composeBom)
 
@@ -52,15 +59,15 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3")
+    implementation("androidx.core:core-ktx:1.15.0")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
+    testImplementation("junit:junit:4.13.2")
 }
 
-// Starter task: requires cargo-ndk, Rust Android targets, and an installed NDK.
-// Run with `-PbuildRust=true` once the Android Rust toolchain is configured.
 val rustDirectory = rootProject.file("core")
-val nativeLibraries = layout.projectDirectory
-    .dir("src/main/jniLibs").asFile
+val nativeLibraries = layout.projectDirectory.dir("src/main/jniLibs").asFile
 
 tasks.register<Exec>("buildRustAndroid") {
     workingDir = rustDirectory
@@ -68,6 +75,7 @@ tasks.register<Exec>("buildRustAndroid") {
         "cargo", "ndk",
         "-t", "arm64-v8a",
         "-t", "armeabi-v7a",
+        "-t", "x86_64",
         "-o", nativeLibraries.absolutePath,
         "build", "--release"
     )

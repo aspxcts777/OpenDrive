@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Apple devices (CarPlay / iAP2 / NCM) -->
+    <usb-device vendor-id="1452" />
+    <!-- Google Android Open Accessory (0x18D1) & AAWireless -->
+    <usb-device vendor-id="6353" />
+    <!-- CH341 USB-to-I2C MFi Bridge (0x1A86:0x5512) -->
+    <usb-device vendor-id="6790" product-id="21778" />
+</resources>

@@ -1,37 +1,33 @@
 # OpenDrive
 
-Starter repository scaffold for a unified Android projection receiver research project.
-
-## Status
-
-This is a structural starter scaffold, not a working CarPlay or Android Auto receiver.
-Protocol adapters, authentication, USB transport, wireless transport, rendering, and
-upstream repository integration still need to be implemented and reviewed.
+Unified Android receiver software for **wired and wireless Apple CarPlay** (powered by `shilapi/xcertplay`) and **wired and wireless Android Auto** (powered by `andreknieriem/open-headunit`), coordinated by a Rust core state & device classification engine.
 
 ## Layout
 
-- `app/`: Kotlin Android application.
-- `core/`: Rust core library and JNI/CXX boundary.
-- `integrations/`: isolated upstream projects and adapter boundaries.
-- `native/`: C/C++ wrappers and native build files.
-- `docs/`: architecture and protocol research notes.
+- `app/`: Kotlin + Jetpack Compose Android application (`MainActivity`, `HomeScreen`, `ProjectionScreen`, `SettingsScreen`, `OpenDriveSessionCoordinator`, `OpenDriveService`, USB & Wireless managers).
+- `core/`: Rust core library (`libopendrive.so`) with USB/device classification, session finite-state machine, protocol stage tracking, and JNI/CXX FFI.
+- `integrations/carplay/`:
+  - `upstream/`: `:carplay-upstream` (`shilapi/xcertplay` `shared/` module, commit `1298fb3`, GPL-3.0).
+  - `adapter/`: `:carplay-adapter` (`CarPlaySessionAdapter` wrapping `CarPlayController`, `AndroidMediaSink`, wired/wireless & `.p7b`/`.pk8` software auth by default).
+- `integrations/android-auto/`:
+  - `upstream/`: `:android-auto-upstream` (extracted core AAP protocol, Conscrypt TLS, framing, USB AOA, and transports from `andreknieriem/open-headunit`, commit `320d0f1`, AGPL-3.0).
+  - `adapter/`: `:android-auto-adapter` (`AndroidAutoSessionAdapter`, `AndroidAutoProtocolRunner`, `AndroidAutoWirelessManager`, `AndroidAutoVideoRenderer`, `AndroidAutoAudioPipeline`, `AndroidAutoKeyStore`).
+- `native/`: C/C++ native build configuration.
+- `docs/`: Architecture and protocol documentation.
+
+## Building & Testing
+
+1. **Rust Core Tests & Android Native Libraries (`libopendrive.so`)**
+   ```powershell
+   cargo test --manifest-path core/Cargo.toml
+   cd core; cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jniLibs build --release
+   ```
+2. **Android Gradle Unit Tests & Debug APK**
+   ```powershell
+   .\gradlew.bat testDebugUnitTest :app:assembleDebug
+   ```
 
 ## Licensing
 
-Original OpenDrive project code is licensed under **GNU General Public License
-v3.0 only (GPL-3.0-only)**. See the full text in `LICENSE`.
-
-This does not relicense third-party code. Each upstream project and dependency
-retains its own licence and notices. Before importing, modifying, linking, or
-distributing any upstream component, record its exact commit, inspect its
-licence and dependency notices, and assess the obligations for the combined
-work. See `OPEN_SOURCE_ATTRIBUTIONS.md`.
-
-SPDX identifier for original OpenDrive code: `GPL-3.0-only`.
-
-## Build status
-
-The files in this scaffold are starting points only. The Gradle and Cargo
-configuration must be aligned with the installed Android Gradle Plugin, SDK,
-NDK, Rust toolchain, and upstream build requirements before a successful build
-can be expected.
+Original OpenDrive code is licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)**.
+Each integrated upstream module retains its own license and notices (`GPL-3.0` for `xcertplay`, `AGPL-3.0` for `open-headunit`). See `OPEN_SOURCE_ATTRIBUTIONS.md` and `LICENSE`.
