@@ -502,8 +502,11 @@ class CarPlayController(
         CarPlayMediaSessionBridge.detach(appContext, this)
         touchExecutor.shutdownNow()
         tunnelExecutor.shutdownNow()
+        val pendingSocket = bluetoothSocket
+        if (pendingSocket != null) {
+            closeBestEffort("wireless Bluetooth socket") { pendingSocket.close() }
+        }
         val service = vpnService
-        unbindVpn()
         Thread(
             {
                 try {
@@ -516,8 +519,9 @@ class CarPlayController(
                     closeBestEffort("USBMUX") { mux?.close() }
                     mux = null
                     if (config.transport == CarPlayTransport.WIRED) {
-                        closeBestEffort("VPN/NCM") { service?.detach() }
+                        closeBestEffort("VPN/NCM") { service?.detach(this@CarPlayController) }
                     }
+                    closeBestEffort("unbind VPN") { unbindVpn() }
                     closeBestEffort("MFi") { mfiSession?.close() }
                     mfiSession = null
                     wirelessIdentification = null
@@ -991,6 +995,7 @@ class CarPlayController(
                     mfi = mfi,
                     listener = sessionListener,
                     media = media,
+                    owner = this@CarPlayController,
                 )
             ) {
                 CarPlayVpnService.AttachResult.Started -> Unit
@@ -1484,7 +1489,7 @@ class CarPlayController(
             ncmOwnedLocally = false
             debugLog("wired NCM/VPN AirPlay transport attached")
             if (closed) {
-                vpnService?.detach()
+                vpnService?.detach(this@CarPlayController)
                 return
             }
 
@@ -1519,7 +1524,7 @@ class CarPlayController(
             )
         } catch (error: Throwable) {
             debugLog("wired bring-up failed", error)
-            if (!ncmOwnedLocally) vpnService?.detach()
+            if (!ncmOwnedLocally) vpnService?.detach(this@CarPlayController)
             fail(error)
         } finally {
             if (ncmOwnedLocally) ncm.close()
@@ -1654,6 +1659,9 @@ class CarPlayController(
                 val socket = device
                     .createRfcommSocketToServiceRecord(UUID.fromString(IAP2_IPHONE_UUID))
                     .also { bluetoothSocket = it }
+                if (isStaleWirelessRun(generation)) {
+                    throw IOException("Wireless Bluetooth connection was cancelled")
+                }
                 connectBluetoothSocket(socket, device.address)
                 if (isStaleWirelessRun(generation)) {
                     throw IOException("Wireless Bluetooth connection was cancelled")
@@ -1743,7 +1751,7 @@ class CarPlayController(
         wirelessTunnelReady.set(false)
         wirelessActiveReported.set(false)
 
-        if (service != null) closeBestEffort("AirPlay service") { service.detach() }
+        if (service != null) closeBestEffort("AirPlay service") { service.detach(this@CarPlayController) }
     }
 
     private fun isBluetoothDeviceConnected(device: BluetoothDevice): Boolean = try {
@@ -1844,6 +1852,7 @@ class CarPlayController(
                 mfi = mfiSession?.client,
                 listener = sessionListener,
                 media = media,
+                owner = this@CarPlayController,
             )
         } catch (error: Throwable) {
             ncm.close()

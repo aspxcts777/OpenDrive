@@ -9,7 +9,7 @@ android {
     ndkVersion = "28.2.13676358"
 
     defaultConfig {
-        minSdk = 29
+        minSdk = 26
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
@@ -17,7 +17,7 @@ android {
 
         externalNativeBuild {
             ndkBuild {
-                arguments += listOf("APP_PLATFORM=android-29")
+                arguments += listOf("APP_PLATFORM=android-26")
             }
         }
 

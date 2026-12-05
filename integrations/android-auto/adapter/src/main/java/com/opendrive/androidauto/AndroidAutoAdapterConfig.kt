@@ -11,6 +11,12 @@ enum class AndroidAutoVideoCodec {
     H265
 }
 
+enum class AndroidAutoHotspotMode {
+    WIFI_P2P,
+    LOCAL_ONLY_HOTSPOT,
+    MANUAL
+}
+
 enum class AndroidAutoResolution(val width: Int, val height: Int) {
     RES_800x480(800, 480),
     RES_1280x720(1280, 720),
@@ -32,6 +38,13 @@ data class AndroidAutoAdapterConfig(
     val nightMode: Boolean = false,
     val rightHandDrive: Boolean = false,
     val useWifiDirect: Boolean = true,
+    val hotspotMode: AndroidAutoHotspotMode = if (useWifiDirect) {
+        AndroidAutoHotspotMode.WIFI_P2P
+    } else {
+        AndroidAutoHotspotMode.LOCAL_ONLY_HOTSPOT
+    },
+    val manualHotspotSsid: String = "",
+    val manualHotspotPassphrase: String = "",
     val targetBluetoothAddress: String = "",
     val clientCertUri: String = "",
     val clientKeyUri: String = "",

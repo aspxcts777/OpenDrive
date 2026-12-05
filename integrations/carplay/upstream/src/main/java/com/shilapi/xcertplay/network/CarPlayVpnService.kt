@@ -55,6 +55,7 @@ class CarPlayVpnService : VpnService() {
     private val sessionsLock = Any()
     private val sessions = mutableSetOf<AirPlaySession>()
     @Volatile private var attachment: AirPlayAttachment? = null
+    @Volatile private var ownerToken: Any? = null
     private var serverSocket: ServerSocket? = null
     private var bridge: Ipv6NcmBridge? = null
     private var tun: ParcelFileDescriptor? = null
@@ -73,12 +74,14 @@ class CarPlayVpnService : VpnService() {
         mfi: MfiAuthenticator?,
         listener: AirPlaySessionListener,
         media: AirPlayMediaHandler,
+        owner: Any? = null,
     ): AttachResult {
         if (active.get()) {
             Log.i(TAG, "replacing stale NCM/VPN attachment")
             releaseLocked()
         }
         active.set(true)
+        ownerToken = owner
         val generation = ++attachGeneration
         return try {
             val address = InetAddress.getByName(linkLocal)
@@ -129,12 +132,14 @@ class CarPlayVpnService : VpnService() {
         mfi: MfiAuthenticator?,
         listener: AirPlaySessionListener,
         media: AirPlayMediaHandler,
+        owner: Any? = null,
     ): AttachResult {
         if (active.get()) {
             Log.i(TAG, "replacing stale local-only Wi-Fi attachment")
             releaseLocked()
         }
         active.set(true)
+        ownerToken = owner
         val generation = ++attachGeneration
         return try {
             startAirPlayServer(
@@ -158,7 +163,11 @@ class CarPlayVpnService : VpnService() {
 
     /** Releases the active AirPlay listener and whichever VPN/NCM transport resources are active. */
     @Synchronized
-    fun detach() {
+    fun detach(owner: Any? = null) {
+        if (owner != null && owner !== ownerToken) {
+            Log.i(TAG, "ignoring stale detach from expired controller")
+            return
+        }
         releaseLocked()
     }
 
@@ -174,6 +183,7 @@ class CarPlayVpnService : VpnService() {
         replacement: AirPlayAttachment,
     ) {
         val server = ServerSocket()
+        server.reuseAddress = true
         server.bind(InetSocketAddress(replacement.bindAddress, replacement.config.port))
         Log.i(TAG, "airplay listener bound=${server.localSocketAddress}")
         attachment = replacement
@@ -281,6 +291,7 @@ class CarPlayVpnService : VpnService() {
     private fun releaseLocked() {
         attachGeneration += 1
         active.set(false)
+        ownerToken = null
         attachment = null
         serverSocket?.close()
         serverSocket = null

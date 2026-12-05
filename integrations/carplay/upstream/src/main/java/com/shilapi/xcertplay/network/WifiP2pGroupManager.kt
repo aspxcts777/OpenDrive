@@ -112,8 +112,41 @@ class WifiP2pGroupManager(
             }
 
             ensureStartActive(attempt)
-            p2pManager.createGroup(p2pChannel, config, createActionListener(attempt))
-            awaitGroupCreated(attempt, deadlineNanos, timeoutMillis)
+            clearExistingGroupBeforeCreate(attempt, p2pChannel, deadlineNanos)
+            for (retry in 0 until CREATE_RETRY_ATTEMPTS) {
+                if (retry > 0) {
+                    removeGroupBlocking(p2pChannel)
+                    val backoffNanos = minOf(
+                        TimeUnit.MILLISECONDS.toNanos(CREATE_RETRY_BASE_MILLIS * retry),
+                        remainingNanos(deadlineNanos),
+                    )
+                    if (backoffNanos <= 0L) break
+                    synchronized(stateLock) {
+                        ensureStartActiveLocked(attempt)
+                        waitNanos(backoffNanos)
+                        ensureStartActiveLocked(attempt)
+                        attempt.failure = null
+                        attempt.failureReasonCode = null
+                        attempt.createSucceeded = false
+                    }
+                }
+                ensureStartActive(attempt)
+                p2pManager.createGroup(p2pChannel, config, createActionListener(attempt))
+                try {
+                    awaitGroupCreated(attempt, deadlineNanos, timeoutMillis)
+                    break
+                } catch (createFailure: IOException) {
+                    val retryable = synchronized(stateLock) {
+                        attempt.failureReasonCode in RETRYABLE_FAILURE_REASONS &&
+                            !attempt.stopped &&
+                            !closed &&
+                            remainingNanos(deadlineNanos) > TimeUnit.MILLISECONDS.toNanos(MIN_RETRY_WINDOW_MILLIS)
+                    }
+                    if (!retryable || retry + 1 >= CREATE_RETRY_ATTEMPTS) {
+                        throw createFailure
+                    }
+                }
+            }
 
             val group = awaitUsableGroup(
                 attempt = attempt,
@@ -188,10 +221,15 @@ class WifiP2pGroupManager(
         }
 
         override fun onFailure(reason: Int) {
-            failAttempt(
-                attempt,
-                IOException("Wi-Fi P2P createGroup failed: ${failureReason(reason)}"),
-            )
+            synchronized(stateLock) {
+                if (startAttempt === attempt && !attempt.stopped && !closed) {
+                    if (attempt.failure == null) {
+                        attempt.failureReasonCode = reason
+                        attempt.failure = IOException("Wi-Fi P2P createGroup failed: ${failureReason(reason)}")
+                    }
+                    stateLock.notifyAll()
+                }
+            }
         }
     }
 
@@ -346,6 +384,28 @@ class WifiP2pGroupManager(
         throw IOException("Interrupted while waiting for Wi-Fi P2P", interrupted)
     }
 
+    private fun clearExistingGroupBeforeCreate(
+        attempt: StartAttempt,
+        channel: WifiP2pManager.Channel,
+        deadlineNanos: Long,
+    ) {
+        val probeNanos = minOf(TimeUnit.MILLISECONDS.toNanos(350), remainingNanos(deadlineNanos))
+        if (probeNanos <= 0L) return
+        val existing = requestGroupInfo(attempt, channel, probeNanos)
+        if (existing != null) {
+            Log.i(TAG, "Removing pre-existing Wi-Fi P2P group before creating new CarPlay group")
+            removeGroupBlocking(channel)
+            val settleNanos = minOf(TimeUnit.MILLISECONDS.toNanos(350), remainingNanos(deadlineNanos))
+            if (settleNanos > 0L) {
+                synchronized(stateLock) {
+                    ensureStartActiveLocked(attempt)
+                    waitNanos(settleNanos)
+                    ensureStartActiveLocked(attempt)
+                }
+            }
+        }
+    }
+
     private fun interfaceAddress(interfaceName: String): InetAddress? {
         val networkInterface = networkInterface(interfaceName) ?: return null
         var ipv4: InetAddress? = null
@@ -496,6 +556,7 @@ class WifiP2pGroupManager(
         var thread: HandlerThread? = null
         var createSucceeded = false
         var failure: IOException? = null
+        var failureReasonCode: Int? = null
         var stopped = false
     }
 
@@ -503,6 +564,13 @@ class WifiP2pGroupManager(
         const val TAG = "xcertplay-usb"
         const val NANOS_PER_MILLISECOND = 1_000_000L
         const val REMOVE_GROUP_TIMEOUT_MILLIS = 2_000L
+        const val CREATE_RETRY_ATTEMPTS = 4
+        const val CREATE_RETRY_BASE_MILLIS = 500L
+        const val MIN_RETRY_WINDOW_MILLIS = 1_500L
+        val RETRYABLE_FAILURE_REASONS = setOf(
+            WifiP2pManager.BUSY,
+            WifiP2pManager.ERROR,
+        )
         val REQUEST_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(500)
     }
 }

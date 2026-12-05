@@ -2,6 +2,7 @@ package com.opendrive.session
 
 import android.content.Context
 import com.opendrive.androidauto.AndroidAutoAdapterConfig
+import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.androidauto.AndroidAutoVideoCodec
@@ -45,6 +46,13 @@ data class OpenDriveSettings(
     val aaAudioEnabled: Boolean = true,
     val aaNightMode: Boolean = false,
     val aaUseWifiDirect: Boolean = true,
+    val aaHotspotMode: AndroidAutoHotspotMode = if (aaUseWifiDirect) {
+        AndroidAutoHotspotMode.WIFI_P2P
+    } else {
+        AndroidAutoHotspotMode.LOCAL_ONLY_HOTSPOT
+    },
+    val aaManualSsid: String = "",
+    val aaManualPassphrase: String = "",
     val aaTargetBluetoothMac: String = "",
     val aaClientCertUri: String = "",
     val aaClientKeyUri: String = ""
@@ -106,7 +114,10 @@ data class OpenDriveSettings(
             microphoneEnabled = aaMicEnabled,
             audioSinkEnabled = aaAudioEnabled,
             nightMode = aaNightMode,
-            useWifiDirect = aaUseWifiDirect,
+            useWifiDirect = aaHotspotMode == AndroidAutoHotspotMode.WIFI_P2P,
+            hotspotMode = aaHotspotMode,
+            manualHotspotSsid = aaManualSsid,
+            manualHotspotPassphrase = aaManualPassphrase,
             targetBluetoothAddress = aaTargetBluetoothMac,
             clientCertUri = aaClientCertUri,
             clientKeyUri = aaClientKeyUri,
@@ -153,6 +164,16 @@ class OpenDriveSettingsStore(context: Context) {
             aaAudioEnabled = prefs.getBoolean("aa_audio", defaults.aaAudioEnabled),
             aaNightMode = prefs.getBoolean("aa_night", defaults.aaNightMode),
             aaUseWifiDirect = prefs.getBoolean("aa_wifi_direct", defaults.aaUseWifiDirect),
+            aaHotspotMode = enumOrDefault(
+                prefs.getString("aa_hotspot_mode", null),
+                if (prefs.getBoolean("aa_wifi_direct", defaults.aaUseWifiDirect)) {
+                    AndroidAutoHotspotMode.WIFI_P2P
+                } else {
+                    AndroidAutoHotspotMode.LOCAL_ONLY_HOTSPOT
+                }
+            ),
+            aaManualSsid = prefs.getString("aa_manual_ssid", "").orEmpty(),
+            aaManualPassphrase = prefs.getString("aa_manual_psk", "").orEmpty(),
             aaTargetBluetoothMac = prefs.getString("aa_bt_mac", "").orEmpty(),
             aaClientCertUri = prefs.getString("aa_cert_uri", "").orEmpty(),
             aaClientKeyUri = prefs.getString("aa_key_uri", "").orEmpty()
@@ -190,7 +211,10 @@ class OpenDriveSettingsStore(context: Context) {
             .putBoolean("aa_mic", settings.aaMicEnabled)
             .putBoolean("aa_audio", settings.aaAudioEnabled)
             .putBoolean("aa_night", settings.aaNightMode)
-            .putBoolean("aa_wifi_direct", settings.aaUseWifiDirect)
+            .putBoolean("aa_wifi_direct", settings.aaHotspotMode == AndroidAutoHotspotMode.WIFI_P2P)
+            .putString("aa_hotspot_mode", settings.aaHotspotMode.name)
+            .putString("aa_manual_ssid", settings.aaManualSsid)
+            .putString("aa_manual_psk", settings.aaManualPassphrase)
             .putString("aa_bt_mac", settings.aaTargetBluetoothMac)
             .putString("aa_cert_uri", settings.aaClientCertUri)
             .putString("aa_key_uri", settings.aaClientKeyUri)

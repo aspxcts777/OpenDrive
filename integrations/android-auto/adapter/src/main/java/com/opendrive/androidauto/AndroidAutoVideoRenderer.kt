@@ -2,6 +2,7 @@ package com.opendrive.androidauto
 
 import android.media.MediaCodec
 import android.media.MediaFormat
+import android.os.Build
 import android.view.Surface
 import com.andrerinas.openheadunit.aap.AapMessageFraming
 import com.andrerinas.openheadunit.utils.AppLog
@@ -186,7 +187,9 @@ class AndroidAutoVideoRenderer(
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, configuredWidth, configuredHeight).apply {
                 csd?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
-                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
             }
             codec.configure(format, targetSurface, null, 0)
             codec.start()

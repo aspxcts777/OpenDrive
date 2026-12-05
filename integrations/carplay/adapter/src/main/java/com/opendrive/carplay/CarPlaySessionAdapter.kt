@@ -162,6 +162,8 @@ class CarPlaySessionAdapter(
             locationSource = null
             audioFocus = null
             activeMfiMode = config.mfiMode
+            oldController?.sendTouch(emptyList())
+            oldController?.close()
             val resolvedDisplay = resolveDisplayConfig(config)
             streamWidth = resolvedDisplay.widthPixels
             streamHeight = resolvedDisplay.heightPixels
@@ -289,16 +291,18 @@ class CarPlaySessionAdapter(
             }
             ctrl.start()
         }.onFailure { err ->
-            stop()
-            val msg = err.message ?: err.javaClass.simpleName
-            updateState(
-                running = false,
-                streaming = false,
-                stageCode = CarPlayCoreStage.FAILED,
-                statusText = "CarPlay Failed to Start",
-                detail = msg,
-                errorMessage = msg
-            )
+            if (generation == generationCounter.get()) {
+                stop()
+                val msg = err.message ?: err.javaClass.simpleName
+                updateState(
+                    running = false,
+                    streaming = false,
+                    stageCode = CarPlayCoreStage.FAILED,
+                    statusText = "CarPlay Failed to Start",
+                    detail = msg,
+                    errorMessage = msg
+                )
+            }
         }
     }
 
@@ -861,7 +865,7 @@ class CarPlaySessionAdapter(
 
     private companion object {
         const val STREAM_TYPE_MAIN_SCREEN = 110
-        const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 4_000L
+        const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 7_500L
         const val PREFS_NAME = "opendrive_carplay_prefs"
         const val KEY_IDENT_PRIVATE = "identity_private"
         const val KEY_IDENT_PUBLIC = "identity_public"

@@ -45,6 +45,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.opendrive.R
+import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.androidauto.AndroidAutoVideoCodec
@@ -348,6 +349,24 @@ fun SettingsScreen(
                         )
                     }
                 }
+                if (draft.carPlayHotspotMode == CarPlayHotspotMode.MANUAL) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.carPlayManualSsid,
+                                label = "Manual Hotspot SSID",
+                                onValueChange = { draft = draft.copy(carPlayManualSsid = it) }
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.carPlayManualPassphrase,
+                                label = "Manual Hotspot Password",
+                                onValueChange = { draft = draft.copy(carPlayManualPassphrase = it) }
+                            )
+                        }
+                    }
+                }
 
                 ToggleRow(
                     label = "HEVC (H.265) video",
@@ -438,11 +457,40 @@ fun SettingsScreen(
                     }
                 }
 
-                ToggleRow(
-                    label = "Use Wi-Fi Direct for Native AA (else LocalOnlyHotspot)",
-                    checked = draft.aaUseWifiDirect,
-                    onCheckedChange = { draft = draft.copy(aaUseWifiDirect = it) }
-                )
+                Text("Wireless Hotspot Mode", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AndroidAutoHotspotMode.entries.forEach { hs ->
+                        ChoiceChip(
+                            label = hs.name,
+                            selected = draft.aaHotspotMode == hs,
+                            accent = Color(0xFF30D158),
+                            onClick = {
+                                draft = draft.copy(
+                                    aaHotspotMode = hs,
+                                    aaUseWifiDirect = hs == AndroidAutoHotspotMode.WIFI_P2P
+                                )
+                            }
+                        )
+                    }
+                }
+                if (draft.aaHotspotMode == AndroidAutoHotspotMode.MANUAL) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.aaManualSsid,
+                                label = "Manual Hotspot SSID",
+                                onValueChange = { draft = draft.copy(aaManualSsid = it) }
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            DarkTextField(
+                                value = draft.aaManualPassphrase,
+                                label = "Manual Hotspot Password",
+                                onValueChange = { draft = draft.copy(aaManualPassphrase = it) }
+                            )
+                        }
+                    }
+                }
                 ToggleRow(
                     label = "Android Auto Audio Output",
                     checked = draft.aaAudioEnabled,

@@ -70,12 +70,44 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
 
         try {
             ensureStartActive(attempt)
-            wifiManager.startLocalOnlyHotspot(
-                createCallback(attempt),
-                Handler(thread.looper),
-            )
-
-            val activeReservation = awaitStart(attempt, deadlineNanos, timeoutMillis)
+            var acquiredReservation: WifiManager.LocalOnlyHotspotReservation? = null
+            for (retry in 0 until START_RETRY_ATTEMPTS) {
+                if (retry > 0) {
+                    val backoffNanos = minOf(
+                        TimeUnit.MILLISECONDS.toNanos(START_RETRY_BASE_MILLIS * retry),
+                        (deadlineNanos - System.nanoTime()).coerceAtLeast(0L),
+                    )
+                    if (backoffNanos <= 0L) break
+                    synchronized(stateLock) {
+                        ensureStartActiveLocked(attempt)
+                        waitNanos(backoffNanos)
+                        ensureStartActiveLocked(attempt)
+                        attempt.failure = null
+                        attempt.failureReasonCode = null
+                    }
+                }
+                ensureStartActive(attempt)
+                wifiManager.startLocalOnlyHotspot(
+                    createCallback(attempt),
+                    Handler(thread.looper),
+                )
+                try {
+                    acquiredReservation = awaitStart(attempt, deadlineNanos, timeoutMillis)
+                    break
+                } catch (startFailure: IOException) {
+                    val retryable = synchronized(stateLock) {
+                        attempt.failureReasonCode in RETRYABLE_FAILURE_REASONS &&
+                            !attempt.stopped &&
+                            !closed &&
+                            deadlineNanos - System.nanoTime() > TimeUnit.MILLISECONDS.toNanos(MIN_RETRY_WINDOW_MILLIS)
+                    }
+                    if (!retryable || retry + 1 >= START_RETRY_ATTEMPTS) {
+                        throw startFailure
+                    }
+                }
+            }
+            val activeReservation = acquiredReservation
+                ?: throw IOException("LocalOnlyHotspot did not start before timeout")
             acquiredMulticastLock = acquireMulticastLock(attempt)
             val configuration = readConfiguration(activeReservation)
             val apInterface = awaitApInterface(
@@ -160,6 +192,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
             override fun onFailed(reason: Int) {
                 synchronized(stateLock) {
                     if (startAttempt === attempt && attempt.failure == null) {
+                        attempt.failureReasonCode = reason
                         attempt.failure = IOException(
                             "LocalOnlyHotspot failed: ${failureReason(reason)}",
                         )
@@ -693,6 +726,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         var thread: HandlerThread? = null
         var reservation: WifiManager.LocalOnlyHotspotReservation? = null
         var failure: IOException? = null
+        var failureReasonCode: Int? = null
         var stopped = false
     }
 
@@ -715,6 +749,14 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private companion object {
         const val MULTICAST_LOCK_TAG = "xcertplay-local-only-hotspot-mdns"
         const val NANOS_PER_MILLISECOND = 1_000_000L
+        const val START_RETRY_ATTEMPTS = 5
+        const val START_RETRY_BASE_MILLIS = 500L
+        const val MIN_RETRY_WINDOW_MILLIS = 1_500L
+        val RETRYABLE_FAILURE_REASONS = setOf(
+            WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE,
+            WifiManager.LocalOnlyHotspotCallback.ERROR_GENERIC,
+            WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL,
+        )
         val INTERFACE_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(100)
         val FALLBACK_ADDRESS_GRACE_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(500)
     }

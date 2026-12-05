@@ -36,4 +36,7 @@ app/src/main/assets/aa/*.pk8
 
 androidauto.apk
 exports/
+signing/
+*.jks
+*.keystore
 
