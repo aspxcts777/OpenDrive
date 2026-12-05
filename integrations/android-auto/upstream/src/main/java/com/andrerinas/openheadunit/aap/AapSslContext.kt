@@ -14,10 +14,13 @@ import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLEngineResult
 import javax.net.ssl.SSLException
 
-class AapSslContext internal constructor(private val sslContext: SSLContext) : AapSsl {
+class AapSslContext internal constructor(
+    private val sslContext: SSLContext,
+    private val nowMillis: () -> Long = SystemClock::elapsedRealtime
+) : AapSsl {
     constructor(keyManager: SingleKeyKeyManager) : this(createSslContext(keyManager))
 
-    fun newSession(): AapSslContext = AapSslContext(sslContext)
+    fun newSession(): AapSslContext = AapSslContext(sslContext, nowMillis)
 
     private lateinit var sslEngine: SSLEngine
     private lateinit var txBuffer: ByteBuffer
@@ -29,98 +32,162 @@ class AapSslContext internal constructor(private val sslContext: SSLContext) : A
 
     @Volatile var isUserDisconnect = false
     @Volatile var onPeerClose: (() -> Unit)? = null
+    @Volatile var lastHandshakeError: String? = null
+        private set
 
-    override fun performHandshake(connection: ProjectionConnection): Boolean {
-        if (prepare() < 0) return false
+    override fun performHandshake(connection: ProjectionConnection): Boolean =
+        performHandshake(connection) { false }
+
+    fun performHandshake(
+        connection: ProjectionConnection,
+        isRetired: () -> Boolean
+    ): Boolean {
+        lastHandshakeError = null
+        if (prepare() < 0) {
+            lastHandshakeError = "Failed to initialize SSLEngine"
+            return false
+        }
 
         var pendingTlsData = ByteArray(0)
         val frames = HandshakeFrameReader(
-            SystemClock::elapsedRealtime,
+            nowMillis,
             if (connection.type == ProjectionConnection.Type.USB) 100 else 1
         ) { bytes, length, timeout ->
-            connection.recvBlocking(bytes, length, timeout, false)
+            if (isRetired() || !connection.isConnected) -1
+            else connection.recvBlocking(bytes, length, timeout, false)
         }
 
-        val deadline = SystemClock.elapsedRealtime() + SSL_HANDSHAKE_TIMEOUT_MS
+        val deadline = nowMillis() + SSL_HANDSHAKE_TIMEOUT_MS
 
-        while (getHandshakeStatus() != SSLEngineResult.HandshakeStatus.FINISHED &&
-            getHandshakeStatus() != SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
-        ) {
-            if (SystemClock.elapsedRealtime() >= deadline) {
-                AppLog.e("SSL Handshake: Timed out after ${SSL_HANDSHAKE_TIMEOUT_MS}ms")
-                return false
-            }
-
-            when (getHandshakeStatus()) {
-                SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> {
-                    if (pendingTlsData.isEmpty()) {
-                        val messageData = readAapMessage(frames, deadline) ?: return false
-                        pendingTlsData = messageData
-                    }
-
-                    rxBuffer.clear()
-                    val data = ByteBuffer.wrap(pendingTlsData)
-                    val result = sslEngine.unwrap(data, rxBuffer)
-                    runDelegatedTasks(result, sslEngine)
-
-                    when (result.status) {
-                        SSLEngineResult.Status.OK -> {
-                            pendingTlsData = if (data.hasRemaining()) {
-                                ByteArray(data.remaining()).also { data.get(it) }
-                            } else {
-                                ByteArray(0)
-                            }
-                        }
-                        SSLEngineResult.Status.BUFFER_UNDERFLOW -> {
-                            val nextMessage = readAapMessage(frames, deadline) ?: return false
-                            pendingTlsData += nextMessage
-                        }
-                        else -> {
-                            AppLog.e("SSL Handshake: unwrap failed with status ${result.status}")
-                            return false
-                        }
-                    }
+        return try {
+            while (getHandshakeStatus() != SSLEngineResult.HandshakeStatus.FINISHED &&
+                getHandshakeStatus() != SSLEngineResult.HandshakeStatus.NOT_HANDSHAKING
+            ) {
+                if (isRetired() || !connection.isConnected) {
+                    lastHandshakeError = "Connection closed during TLS handshake"
+                    AppLog.w("SSL Handshake: Aborted (retired/disconnected)")
+                    return false
+                }
+                if (nowMillis() >= deadline) {
+                    lastHandshakeError = "TLS handshake timed out after ${SSL_HANDSHAKE_TIMEOUT_MS / 1000}s"
+                    AppLog.e("SSL Handshake: Timed out after ${SSL_HANDSHAKE_TIMEOUT_MS}ms")
+                    return false
                 }
 
-                SSLEngineResult.HandshakeStatus.NEED_WRAP -> {
-                    val handshakeData = handshakeRead()
-                    val bio = Messages.createRawMessage(0, 3, 3, handshakeData)
-                    if (connection.sendBlocking(bio, bio.size, 2000) != bio.size) {
-                        AppLog.e("SSL Handshake: Send failed")
+                when (getHandshakeStatus()) {
+                    SSLEngineResult.HandshakeStatus.NEED_UNWRAP -> {
+                        if (pendingTlsData.isEmpty()) {
+                            val messageData = readAapMessage(frames, deadline, connection, isRetired) ?: return false
+                            pendingTlsData = messageData
+                        }
+
+                        rxBuffer.clear()
+                        val data = ByteBuffer.wrap(pendingTlsData)
+                        val result = sslEngine.unwrap(data, rxBuffer)
+                        runDelegatedTasks(result, sslEngine)
+
+                        when (result.status) {
+                            SSLEngineResult.Status.OK -> {
+                                pendingTlsData = if (data.hasRemaining()) {
+                                    ByteArray(data.remaining()).also { data.get(it) }
+                                } else {
+                                    ByteArray(0)
+                                }
+                            }
+                            SSLEngineResult.Status.BUFFER_UNDERFLOW -> {
+                                val nextMessage = readAapMessage(frames, deadline, connection, isRetired) ?: return false
+                                pendingTlsData += nextMessage
+                            }
+                            SSLEngineResult.Status.BUFFER_OVERFLOW -> {
+                                val appSize = (sslEngine.handshakeSession ?: sslEngine.session).applicationBufferSize
+                                val grown = maxOf(rxBuffer.capacity() * 2, appSize + 50)
+                                rxBuffer = ByteBuffer.allocateDirect(grown)
+                                plaintextBuffer = ByteArray(rxBuffer.capacity())
+                            }
+                            else -> {
+                                lastHandshakeError = "TLS unwrap failed (${result.status})"
+                                AppLog.e("SSL Handshake: unwrap failed with status ${result.status}")
+                                return false
+                            }
+                        }
+                    }
+
+                    SSLEngineResult.HandshakeStatus.NEED_WRAP -> {
+                        val handshakeData = handshakeRead()
+                        if (handshakeData.isNotEmpty()) {
+                            val bio = Messages.createRawMessage(0, 3, 3, handshakeData)
+                            if (connection.sendBlocking(bio, bio.size, 2000) != bio.size) {
+                                lastHandshakeError = "Failed to send TLS handshake frame"
+                                AppLog.e("SSL Handshake: Send failed")
+                                return false
+                            }
+                        }
+                    }
+
+                    SSLEngineResult.HandshakeStatus.NEED_TASK -> {
+                        runDelegatedTasks()
+                    }
+
+                    else -> {
+                        val status = getHandshakeStatus()
+                        lastHandshakeError = "Unexpected TLS state ($status)"
+                        AppLog.e("SSL Handshake: Unexpected status $status")
                         return false
                     }
                 }
-
-                SSLEngineResult.HandshakeStatus.NEED_TASK -> {
-                    runDelegatedTasks()
-                }
-
-                else -> {
-                    AppLog.e("SSL Handshake: Unexpected status ${getHandshakeStatus()}")
-                    return false
-                }
             }
+            true
+        } catch (e: Exception) {
+            lastHandshakeError = e.message ?: e.javaClass.simpleName
+            AppLog.e("SSL Handshake failed", e)
+            false
         }
-        return true
     }
 
-    private fun readAapMessage(frames: HandshakeFrameReader, deadline: Long): ByteArray? {
-        while (SystemClock.elapsedRealtime() < deadline) {
-            val frame = frames.readFrame(deadline) ?: return null
+    private fun readAapMessage(
+        frames: HandshakeFrameReader,
+        deadline: Long,
+        connection: ProjectionConnection,
+        isRetired: () -> Boolean
+    ): ByteArray? {
+        while (nowMillis() < deadline) {
+            if (isRetired() || !connection.isConnected) {
+                lastHandshakeError = "Peer closed connection during TLS handshake"
+                AppLog.w("SSL Handshake: Peer closed connection while awaiting TLS frame")
+                return null
+            }
+            val frame = frames.readFrame(deadline) ?: break
             if (HandshakeMessagePolicy.isLateVersionResponse(frame)) {
                 if (AapVersionNegotiation.parse(frame, frame.size)?.accepted != true) {
+                    lastHandshakeError = "Peer rejected AAP version"
                     AppLog.e("SSL Handshake: invalid late VERSION_RESPONSE")
                     return null
                 }
                 continue
             }
             if (frame[0] != 0.toByte() || frame[4] != 0.toByte() || frame[5] != 3.toByte()) {
-                AppLog.e("SSL Handshake: expected channel 0 SSL_HANDSHAKE message")
+                val channel = frame[0].toInt() and 0xFF
+                val msgType = ((frame[4].toInt() and 0xFF) shl 8) or (frame[5].toInt() and 0xFF)
+                lastHandshakeError = "Unexpected AAP message during TLS (ch=$channel, type=$msgType)"
+                AppLog.e("SSL Handshake: expected channel 0 SSL_HANDSHAKE message, got ch=$channel type=$msgType")
                 return null
             }
             return frame.copyOfRange(6, frame.size)
         }
-        AppLog.e("SSL Handshake: receive deadline expired")
+        if (nowMillis() >= deadline) {
+            lastHandshakeError = "Timed out waiting for peer TLS handshake"
+            AppLog.e("SSL Handshake: receive deadline expired")
+        } else if (isRetired()) {
+            lastHandshakeError = "Connection closed during TLS handshake"
+            AppLog.w("SSL Handshake: aborted by caller during receive")
+        } else if (!connection.isConnected) {
+            lastHandshakeError =
+                "Peer closed connection during TLS handshake (if Android Auto showed Error 7, import a trusted AA cert/key in Settings)"
+            AppLog.w("SSL Handshake: peer closed TCP connection during TLS handshake")
+        } else {
+            lastHandshakeError = "No TLS handshake response from peer"
+            AppLog.e("SSL Handshake: receive ended without complete TLS frame")
+        }
         return null
     }
 
@@ -169,13 +236,21 @@ class AapSslContext internal constructor(private val sslContext: SSLContext) : A
     }
 
     private fun handshakeRead(): ByteArray {
-        txBuffer.clear()
-        val result = sslEngine.wrap(emptyArray(), txBuffer)
-        runDelegatedTasks(result, sslEngine)
-        val resultBuffer = ByteArray(result.bytesProduced())
-        txBuffer.flip()
-        txBuffer.get(resultBuffer)
-        return resultBuffer
+        while (true) {
+            txBuffer.clear()
+            val result = sslEngine.wrap(emptyArray(), txBuffer)
+            runDelegatedTasks(result, sslEngine)
+            if (result.status == SSLEngineResult.Status.BUFFER_OVERFLOW) {
+                val netSize = (sslEngine.handshakeSession ?: sslEngine.session).packetBufferSize
+                val grown = maxOf(txBuffer.capacity() * 2, netSize + 64)
+                txBuffer = ByteBuffer.allocateDirect(grown)
+                continue
+            }
+            val resultBuffer = ByteArray(result.bytesProduced())
+            txBuffer.flip()
+            txBuffer.get(resultBuffer)
+            return resultBuffer
+        }
     }
 
     private lateinit var plaintextBuffer: ByteArray

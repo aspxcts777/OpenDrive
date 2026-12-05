@@ -117,7 +117,11 @@ internal class AudioModeLeaseManager(
     private fun release() {
         check(users > 0)
         users--
-        if (users == 0 && changedMode && readMode() == communicationMode) {
+        if (users == 0 &&
+            changedMode &&
+            communicationMode != AudioManager.MODE_NORMAL &&
+            readMode() == communicationMode
+        ) {
             writeMode(previousMode)
         }
     }
@@ -134,7 +138,8 @@ internal object MicrophoneAudioMode {
             AudioModeLeaseManager(
                 readMode = { audioManager.mode },
                 writeMode = { audioManager.mode = it },
-                communicationMode = AudioManager.MODE_IN_COMMUNICATION,
+                // Keep head units in MODE_NORMAL so Siri/call recording does not latch call mode.
+                communicationMode = AudioManager.MODE_NORMAL,
             ).also { leases = it }
         }
         return manager.acquire()

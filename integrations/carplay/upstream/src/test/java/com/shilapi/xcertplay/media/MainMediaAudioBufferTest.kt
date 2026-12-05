@@ -25,6 +25,11 @@ class MainMediaAudioBufferTest {
     }
 
     @Test
+    fun defaultDurationProvidesWirelessJitterHeadroom() {
+        assertEquals(400, MainMediaAudioBuffer.DEFAULT_DURATION_MS)
+    }
+
+    @Test
     fun onlyMediaCategoryUsesConfiguredTrackBuffer() {
         assertTrue(MainMediaAudioBuffer.isMainMedia("media", 100))
         assertTrue(MainMediaAudioBuffer.isMainMedia("MEDIA", 102))

@@ -25,3 +25,15 @@ target/
 app/src/main/assets/mfi/*.p7b
 app/src/main/assets/mfi/*.pk8
 
+# Local Android Auto credentials dropped into assets/aa before building
+app/src/main/assets/aa/*.pem
+app/src/main/assets/aa/*.crt
+app/src/main/assets/aa/*.cer
+app/src/main/assets/aa/*.p7b
+app/src/main/assets/aa/*.der
+app/src/main/assets/aa/*.key
+app/src/main/assets/aa/*.pk8
+
+androidauto.apk
+exports/
+

@@ -4,12 +4,17 @@ import android.content.Context
 import android.net.Uri
 import android.util.Base64
 import com.andrerinas.openheadunit.ssl.SingleKeyKeyManager
+import org.bouncycastle.asn1.pkcs.PrivateKeyInfo
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo
 import org.bouncycastle.cert.X509v3CertificateBuilder
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.jce.provider.BouncyCastleProvider
+import org.bouncycastle.openssl.PEMKeyPair
+import org.bouncycastle.openssl.PEMParser
+import org.bouncycastle.openssl.jcajce.JcaPEMKeyConverter
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import java.io.StringReader
 import java.math.BigInteger
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
@@ -40,11 +45,28 @@ object AndroidAutoKeyStore {
             val keyBytes = context.contentResolver.openInputStream(Uri.parse(keyUri))?.use { it.readBytes() }
                 ?: error("Cannot open Android Auto private key URI")
             return SingleKeyKeyManager(
-                SingleKeyKeyManager.parseCertificate(certBytes),
-                SingleKeyKeyManager.parsePrivateKey(keyBytes)
+                SingleKeyKeyManager.parseCertificateChain(certBytes),
+                parseFlexiblePrivateKey(keyBytes)
             )
         }
         return loadOrGenerateLocal(context)
+    }
+
+    internal fun parseFlexiblePrivateKey(bytes: ByteArray): PrivateKey {
+        val text = String(bytes, Charsets.UTF_8)
+        if (text.contains("-----BEGIN ")) {
+            val converter = JcaPEMKeyConverter()
+            PEMParser(StringReader(text)).use { parser ->
+                while (true) {
+                    val obj = parser.readObject() ?: break
+                    when (obj) {
+                        is PEMKeyPair -> return converter.getKeyPair(obj).private
+                        is PrivateKeyInfo -> return converter.getPrivateKey(obj)
+                    }
+                }
+            }
+        }
+        return SingleKeyKeyManager.parsePrivateKey(bytes)
     }
 
     private fun loadOrGenerateLocal(context: Context): SingleKeyKeyManager {

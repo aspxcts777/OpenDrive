@@ -16,17 +16,23 @@ import javax.net.ssl.X509ExtendedKeyManager
 import javax.net.ssl.X509KeyManager
 
 class SingleKeyKeyManager(
-    certificate: X509Certificate,
+    certificateChain: Array<X509Certificate>,
     privateKey: PrivateKey
 ) : X509ExtendedKeyManager() {
+    constructor(
+        certificate: X509Certificate,
+        privateKey: PrivateKey
+    ) : this(arrayOf(certificate), privateKey)
+
     private val delegate: X509KeyManager
     private val alias: String
 
     init {
+        require(certificateChain.isNotEmpty()) { "Certificate chain must not be empty" }
         val ks = KeyStore.getInstance(KeyStore.getDefaultType())
         ks.load(null)
-        ks.setCertificateEntry(DEFAULT_ALIAS, certificate)
-        ks.setKeyEntry(DEFAULT_ALIAS, privateKey, charArrayOf(), arrayOf(certificate))
+        ks.setCertificateEntry(DEFAULT_ALIAS, certificateChain.first())
+        ks.setKeyEntry(DEFAULT_ALIAS, privateKey, charArrayOf(), certificateChain)
         alias = ks.aliases().toList().firstOrNull() ?: DEFAULT_ALIAS
 
         val kmf = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
@@ -62,8 +68,15 @@ class SingleKeyKeyManager(
         private const val DEFAULT_ALIAS = "defaultSingleKeyAlias"
 
         fun parseCertificate(bytes: ByteArray): X509Certificate =
-            CertificateFactory.getInstance("X.509")
-                .generateCertificate(ByteArrayInputStream(bytes)) as X509Certificate
+            parseCertificateChain(bytes).first()
+
+        fun parseCertificateChain(bytes: ByteArray): Array<X509Certificate> {
+            val certs = CertificateFactory.getInstance("X.509")
+                .generateCertificates(ByteArrayInputStream(bytes))
+                .filterIsInstance<X509Certificate>()
+            require(certs.isNotEmpty()) { "No X.509 certificates found" }
+            return certs.toTypedArray()
+        }
 
         fun parsePrivateKey(bytes: ByteArray): PrivateKey {
             val text = String(bytes, Charsets.UTF_8)
@@ -78,7 +91,11 @@ class SingleKeyKeyManager(
                 bytes
             }
             val spec = PKCS8EncodedKeySpec(der)
-            return KeyFactory.getInstance("RSA").generatePrivate(spec)
+            return runCatching {
+                KeyFactory.getInstance("RSA").generatePrivate(spec)
+            }.getOrElse {
+                KeyFactory.getInstance("EC").generatePrivate(spec)
+            }
         }
     }
 }

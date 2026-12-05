@@ -11,6 +11,7 @@ import android.view.Surface
 import com.andrerinas.openheadunit.aap.AapMessage
 import com.andrerinas.openheadunit.aap.AapSessionCodec
 import com.andrerinas.openheadunit.aap.AapSslContext
+import com.andrerinas.openheadunit.aap.HandshakeFailure
 import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.MicCaptureFormat
 import com.andrerinas.openheadunit.aap.protocol.messages.DrivingStatusEvent
@@ -49,6 +50,8 @@ class AndroidAutoProtocolRunner(
 ) : Closeable {
 
     private val running = AtomicBoolean(false)
+    private val closedByCaller = AtomicBoolean(false)
+    @Volatile private var peerStopReason: String? = null
     private val mediaSessionIds = ConcurrentHashMap<Int, Int>()
     private val micSessionCounter = AtomicInteger(1)
     @Volatile private var activeMicSessionId: Int = 0
@@ -78,6 +81,8 @@ class AndroidAutoProtocolRunner(
 
     fun start(surface: Surface?) {
         if (!running.compareAndSet(false, true)) return
+        closedByCaller.set(false)
+        peerStopReason = null
         videoRenderer.setSurface(surface)
         videoRenderer.start(config.codec, config.resolution.width, config.resolution.height)
 
@@ -141,6 +146,7 @@ class AndroidAutoProtocolRunner(
     }
 
     override fun close() {
+        closedByCaller.set(true)
         if (!running.compareAndSet(true, false)) return
         sendHandler?.removeCallbacksAndMessages(null)
         // Best-effort ByeBye off the calling thread so main-thread callers never hit NetworkOnMainThreadException.
@@ -173,15 +179,24 @@ class AndroidAutoProtocolRunner(
             onStage(AndroidAutoCoreStage.VERSION_NEGOTIATION, "GAL Version Negotiation", "Negotiating AAP version")
             val keyManager = AndroidAutoKeyStore.loadKeyManager(context, config.clientCertUri, config.clientKeyUri)
             val ssl = AapSslContext(keyManager)
-            val sessionCodec = AapSessionCodec(connection, ssl) {
+            val sessionCodec = AapSessionCodec(connection, ssl, onPeerClose = {
+                peerStopReason = "Peer closed encrypted channel"
+                AppLog.i("AndroidAutoProtocolRunner: peer closed TLS session")
                 running.set(false)
-            }
+            })
             codec = sessionCodec
 
-            onStage(AndroidAutoCoreStage.TLS_HANDSHAKE, "AAP TLS Handshake", "Establishing encrypted channel")
-            val version = sessionCodec.performHandshake(1, 6) { !running.get() }
+            val version = sessionCodec.performHandshake(
+                major = 1,
+                minor = 6,
+                isRetired = { !running.get() },
+                onTlsStarted = {
+                    onStage(AndroidAutoCoreStage.TLS_HANDSHAKE, "AAP TLS Handshake", "Establishing encrypted channel")
+                }
+            )
             if (version == null) {
-                disconnectReason = "AAP handshake failed (${sessionCodec.lastFailure})"
+                disconnectReason = buildHandshakeFailureMessage(sessionCodec.lastFailure, sessionCodec.lastErrorDetail)
+                AppLog.w("AndroidAutoProtocolRunner: $disconnectReason")
                 return
             }
 
@@ -214,7 +229,10 @@ class AndroidAutoProtocolRunner(
             audioPipeline.stopAll()
             videoRenderer.stop()
             sendThread?.quitSafely()
-            onDisconnected(disconnectReason)
+            onDisconnected(if (closedByCaller.get()) null else (disconnectReason ?: peerStopReason))
+            AppLog.i(
+                "AndroidAutoProtocolRunner: session ended (reason=${if (closedByCaller.get()) "caller_stop" else (disconnectReason ?: peerStopReason ?: "unknown")})"
+            )
         }
     }
 
@@ -300,6 +318,10 @@ class AndroidAutoProtocolRunner(
                 )
             }
             Control.ControlMsgType.MESSAGE_BYEBYE_REQUEST_VALUE -> {
+                val req = runCatching { msg.parse(Control.ByeByeRequest.newBuilder()).build() }.getOrNull()
+                val reasonName = req?.reason?.name ?: "UNKNOWN"
+                AppLog.i("AndroidAutoProtocolRunner: ByeByeRequest ($reasonName)")
+                peerStopReason = "Android Auto ended session ($reasonName)"
                 val resp = Control.ByeByeResponse.newBuilder().build()
                 enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE, resp))
                 running.set(false)
@@ -344,8 +366,10 @@ class AndroidAutoProtocolRunner(
             Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
                 val req = msg.parse(Media.VideoFocusRequestNotification.newBuilder()).build()
                 val gain = req.mode != Media.VideoFocusMode.VIDEO_FOCUS_NATIVE
+                AppLog.i("AndroidAutoProtocolRunner: VideoFocusRequest mode=${req.mode} gain=$gain")
                 enqueueSend(VideoFocusEvent(gain = gain, unsolicited = false, channel = Channel.ID_VID))
                 if (!gain) {
+                    peerStopReason = "Android Auto released video focus"
                     running.set(false)
                 }
             }
@@ -705,5 +729,14 @@ class AndroidAutoProtocolRunner(
             )
             .addAllServices(services)
             .build()
+    }
+
+    private fun buildHandshakeFailureMessage(failure: HandshakeFailure, detail: String?): String = when {
+        failure == HandshakeFailure.PEER_SILENT &&
+            config.transport == AndroidAutoTransportMode.HEADUNIT_SERVER_TCP ->
+            "No response from Headunit Server at ${config.targetIp}:${config.targetPort} " +
+                "(restart Head unit server in Android Auto settings)"
+        !detail.isNullOrBlank() -> "AAP handshake failed ($failure): $detail"
+        else -> "AAP handshake failed ($failure)"
     }
 }

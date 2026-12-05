@@ -911,12 +911,16 @@ private class AudioRenderer(
                 minBufferBytes = minBuffer,
             )
         } else {
-            maxOf(minBuffer * 4, MIN_TRACK_BUFFER_BYTES)
+            maxOf(minBuffer * 6, MIN_TRACK_BUFFER_BYTES)
         }
-        startThresholdBytes = if (format.audioType == "telephony" || format.audioType == "speechrecognition") {
-            maxOf(minBuffer, MIN_START_BUFFER_BYTES)
+        val frameBytes = trackChannelCount * BYTES_PER_PCM_16_SAMPLE
+        val maxSafeThreshold = (bufferBytes - frameBytes).coerceAtLeast(frameBytes)
+        startThresholdBytes = if (configuredMainMediaBuffer) {
+            // Prebuffer roughly half the track capacity (~200 ms at the 400 ms default) before
+            // starting playback so wireless burst jitter does not underrun immediately.
+            maxOf(minBuffer, bufferBytes / 2).coerceAtMost(maxSafeThreshold)
         } else {
-            maxOf(minBuffer, MIN_START_BUFFER_BYTES)
+            maxOf(minBuffer, MIN_START_BUFFER_BYTES).coerceAtMost(maxSafeThreshold)
         }
         track = AudioTrack.Builder()
             .setAudioAttributes(audioAttributes())
@@ -983,7 +987,8 @@ private class AudioRenderer(
 
     private fun usageFor(channel: AudioChannel): Int = when (channel) {
         AudioChannel.MEDIA -> AudioAttributes.USAGE_MEDIA
-        AudioChannel.PHONE -> AudioAttributes.USAGE_VOICE_COMMUNICATION
+        // Keep phone audio on USAGE_MEDIA so car head units do not latch into in-call mode.
+        AudioChannel.PHONE -> AudioAttributes.USAGE_MEDIA
         AudioChannel.ASSISTANT -> AudioAttributes.USAGE_ASSISTANT
         AudioChannel.NAVIGATION -> AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
     }

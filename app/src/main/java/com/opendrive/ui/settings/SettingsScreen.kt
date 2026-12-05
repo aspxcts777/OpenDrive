@@ -72,6 +72,7 @@ fun SettingsScreen(
     onScanCarPlayFolder: () -> Unit,
     onPickAaCert: () -> Unit,
     onPickAaKey: () -> Unit,
+    onScanAaFolder: () -> Unit,
     onBack: () -> Unit
 ) {
     var draft by remember { mutableStateOf(settings) }
@@ -419,7 +420,7 @@ fun SettingsScreen(
                     }
                 }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedButton(onClick = onPickAaCert) {
                         Text(
                             if (draft.aaClientCertUri.isBlank()) "Import AA TLS Cert" else "AA Cert Imported",
@@ -431,6 +432,9 @@ fun SettingsScreen(
                             if (draft.aaClientKeyUri.isBlank()) "Import AA TLS Key" else "AA Key Imported",
                             color = Color.White
                         )
+                    }
+                    OutlinedButton(onClick = onScanAaFolder) {
+                        Text("Rescan assets/aa", color = Color.White)
                     }
                 }
 

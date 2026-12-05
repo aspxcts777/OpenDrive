@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay.media
 
+import android.media.AudioManager
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -56,6 +57,22 @@ class MicrophoneGainTest {
 
         assertArrayEquals(pcm(-5_000, 5_000), pcm)
         assertEquals(5_000, peak)
+    }
+
+    @Test
+    fun normalAudioModeLeaseClearsStuckCallModeAndDoesNotRestoreIt() {
+        var currentMode = AudioManager.MODE_IN_COMMUNICATION
+        val manager = AudioModeLeaseManager(
+            readMode = { currentMode },
+            writeMode = { currentMode = it },
+            communicationMode = AudioManager.MODE_NORMAL,
+        )
+
+        val lease = manager.acquire()
+        assertEquals(AudioManager.MODE_NORMAL, currentMode)
+
+        lease.close()
+        assertEquals(AudioManager.MODE_NORMAL, currentMode)
     }
 
     private fun pcm(vararg samples: Int): ByteArray = ByteArray(samples.size * 2).also { bytes ->

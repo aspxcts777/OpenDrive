@@ -121,6 +121,7 @@ class MainActivity : ComponentActivity() {
                         onScanCarPlayFolder = { coordinator.scanCarPlayCredentials() },
                         onPickAaCert = { launchDocumentPicker(pickAaCert, "Android Auto certificate") },
                         onPickAaKey = { launchDocumentPicker(pickAaKey, "Android Auto private key") },
+                        onScanAaFolder = { coordinator.scanAndroidAutoCredentials() },
                         onBack = { showSettings = false }
                     )
                 }

@@ -180,12 +180,22 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
 
     fun scanCarPlayCredentials(): String {
         val current = _uiState.value.settings
-        val updated = autoImportCredentials(current, forceRescan = true)
+        val updated = autoImportCarPlayCredentials(current, forceRescan = true)
         if (updated != current || (updated.carPlayLocalCertUri.isNotBlank() && updated.carPlayLocalKeyUri.isNotBlank())) {
             updateSettings(updated)
             return "Loaded .p7b/.pk8 credentials"
         }
-        return "Place .p7b & .pk8 in assets/mfi or ${preferredCarPlayFolder().absolutePath}"
+        return "Place .p7b & .pk8 in assets/mfi or ${preferredCredentialFolder("carplay").absolutePath}"
+    }
+
+    fun scanAndroidAutoCredentials(): String {
+        val current = _uiState.value.settings
+        val updated = autoImportAndroidAutoCredentials(current, forceRescan = true)
+        if (updated != current || (updated.aaClientCertUri.isNotBlank() && updated.aaClientKeyUri.isNotBlank())) {
+            updateSettings(updated)
+            return "Loaded Android Auto TLS cert & key"
+        }
+        return "Place AA cert & key in assets/aa or ${preferredCredentialFolder("aa").absolutePath}"
     }
 
     fun reportPickerUnavailable(kind: String) {
@@ -484,8 +494,8 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         _uiState.value = _uiState.value.copy(rustTelemetry = snapshot)
     }
 
-    private fun preferredCarPlayFolder(): File {
-        val dir = appContext.getExternalFilesDir("carplay") ?: File(appContext.filesDir, "carplay")
+    private fun preferredCredentialFolder(dirName: String): File {
+        val dir = appContext.getExternalFilesDir(dirName) ?: File(appContext.filesDir, dirName)
         if (!dir.exists()) {
             runCatching { dir.mkdirs() }
         }
@@ -496,51 +506,30 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         settings: OpenDriveSettings,
         forceRescan: Boolean = false
     ): OpenDriveSettings {
-        val authority = "${appContext.packageName}.fileprovider"
-        val assetUris = importFromAssetsMfi(authority)
-        val usingAssetManagedCert = settings.carPlayLocalCertUri.isBlank() ||
-            settings.carPlayLocalCertUri.contains("/carplay_internal/")
-        val usingAssetManagedKey = settings.carPlayLocalKeyUri.isBlank() ||
-            settings.carPlayLocalKeyUri.contains("/carplay_internal/")
+        val withCarPlay = autoImportCarPlayCredentials(settings, forceRescan)
+        return autoImportAndroidAutoCredentials(withCarPlay, forceRescan)
+    }
 
-        var resolvedCert = settings.carPlayLocalCertUri
-        var resolvedKey = settings.carPlayLocalKeyUri
-
-        if (assetUris.first != null && (forceRescan || usingAssetManagedCert)) {
-            resolvedCert = assetUris.first!!
-        }
-        if (assetUris.second != null && (forceRescan || usingAssetManagedKey)) {
-            resolvedKey = assetUris.second!!
-        }
-
-        if (resolvedCert.isBlank() || resolvedKey.isBlank() || forceRescan) {
-            val candidates = listOfNotNull(
-                appContext.getExternalFilesDir("mfi"),
-                appContext.getExternalFilesDir("carplay"),
-                File(appContext.filesDir, "mfi"),
-                File(appContext.filesDir, "carplay")
-            ).distinct()
-            var p7bFile: File? = null
-            var pk8File: File? = null
-            for (dir in candidates) {
-                val files = dir.listFiles().orEmpty()
-                if (p7bFile == null) {
-                    p7bFile = files.firstOrNull { it.isFile && it.name.endsWith(".p7b", ignoreCase = true) }
-                }
-                if (pk8File == null) {
-                    pk8File = files.firstOrNull { it.isFile && it.name.endsWith(".pk8", ignoreCase = true) }
+    private fun autoImportCarPlayCredentials(
+        settings: OpenDriveSettings,
+        forceRescan: Boolean
+    ): OpenDriveSettings {
+        val (resolvedCert, resolvedKey) = resolveCredentialPair(
+            currentCertUri = settings.carPlayLocalCertUri,
+            currentKeyUri = settings.carPlayLocalKeyUri,
+            assetFolder = "mfi",
+            internalDirName = "carplay",
+            internalUriMarker = "/carplay_internal/",
+            externalFolders = listOf("mfi", "carplay"),
+            forceRescan = forceRescan,
+            classifyEntry = { name, _ ->
+                when {
+                    name.endsWith(".p7b", ignoreCase = true) -> CredentialRole.CERT
+                    name.endsWith(".pk8", ignoreCase = true) -> CredentialRole.KEY
+                    else -> null
                 }
             }
-            if (assetUris.first == null && p7bFile != null && (forceRescan || resolvedCert.isBlank())) {
-                resolvedCert = runCatching { FileProvider.getUriForFile(appContext, authority, p7bFile).toString() }
-                    .getOrDefault(resolvedCert)
-            }
-            if (assetUris.second == null && pk8File != null && (forceRescan || resolvedKey.isBlank())) {
-                resolvedKey = runCatching { FileProvider.getUriForFile(appContext, authority, pk8File).toString() }
-                    .getOrDefault(resolvedKey)
-            }
-        }
-
+        )
         val updated = settings.copy(
             carPlayLocalCertUri = resolvedCert,
             carPlayLocalKeyUri = resolvedKey
@@ -551,20 +540,141 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         return updated
     }
 
-    private fun importFromAssetsMfi(authority: String): Pair<String?, String?> {
-        val entries = runCatching { appContext.assets.list("mfi").orEmpty() }.getOrDefault(emptyArray())
-        val p7bName = entries.firstOrNull { it.endsWith(".p7b", ignoreCase = true) }
-        val pk8Name = entries.firstOrNull { it.endsWith(".pk8", ignoreCase = true) }
-        if (p7bName == null && pk8Name == null) return null to null
+    private fun autoImportAndroidAutoCredentials(
+        settings: OpenDriveSettings,
+        forceRescan: Boolean
+    ): OpenDriveSettings {
+        val (resolvedCert, resolvedKey) = resolveCredentialPair(
+            currentCertUri = settings.aaClientCertUri,
+            currentKeyUri = settings.aaClientKeyUri,
+            assetFolder = "aa",
+            internalDirName = "aa",
+            internalUriMarker = "/aa_internal/",
+            externalFolders = listOf("aa"),
+            forceRescan = forceRescan,
+            classifyEntry = ::classifyAndroidAutoCredential
+        )
+        val updated = settings.copy(
+            aaClientCertUri = resolvedCert,
+            aaClientKeyUri = resolvedKey
+        )
+        if (updated != settings && !forceRescan) {
+            settingsStore.save(updated)
+        }
+        return updated
+    }
 
-        val destDir = File(appContext.filesDir, "carplay").apply {
-            if (!exists()) runCatching { mkdirs() }
+    private enum class CredentialRole { CERT, KEY }
+
+    private fun classifyAndroidAutoCredential(name: String, headerBytes: () -> ByteArray?): CredentialRole? {
+        val lower = name.lowercase()
+        val ext = lower.substringAfterLast('.', "")
+        if (ext !in setOf("pem", "crt", "cer", "p7b", "der", "key", "pk8")) return null
+        if (ext in setOf("crt", "cer", "p7b")) return CredentialRole.CERT
+        if (ext in setOf("key", "pk8")) return CredentialRole.KEY
+
+        val header = headerBytes()?.let { String(it, Charsets.UTF_8) }.orEmpty()
+        if (header.contains("BEGIN CERTIFICATE")) return CredentialRole.CERT
+        if (header.contains("PRIVATE KEY")) return CredentialRole.KEY
+
+        return when {
+            lower.contains("key") || lower.contains("priv") || lower.contains("identity") -> CredentialRole.KEY
+            lower.contains("cert") || lower.contains("chain") || lower.contains("ca") -> CredentialRole.CERT
+            else -> null
+        }
+    }
+
+    private fun resolveCredentialPair(
+        currentCertUri: String,
+        currentKeyUri: String,
+        assetFolder: String,
+        internalDirName: String,
+        internalUriMarker: String,
+        externalFolders: List<String>,
+        forceRescan: Boolean,
+        classifyEntry: (name: String, headerBytes: () -> ByteArray?) -> CredentialRole?
+    ): Pair<String, String> {
+        val authority = "${appContext.packageName}.fileprovider"
+        val assetUris = importFromAssetsFolder(authority, assetFolder, internalDirName, classifyEntry)
+        val usingAssetManagedCert = currentCertUri.isBlank() || currentCertUri.contains(internalUriMarker)
+        val usingAssetManagedKey = currentKeyUri.isBlank() || currentKeyUri.contains(internalUriMarker)
+
+        var resolvedCert = currentCertUri
+        var resolvedKey = currentKeyUri
+
+        if (assetUris.first != null && assetUris.second != null) {
+            if (forceRescan || usingAssetManagedCert) {
+                resolvedCert = assetUris.first!!
+            }
+            if (forceRescan || usingAssetManagedKey) {
+                resolvedKey = assetUris.second!!
+            }
+        } else {
+            if (usingAssetManagedCert) resolvedCert = ""
+            if (usingAssetManagedKey) resolvedKey = ""
+        }
+
+        if (resolvedCert.isBlank() || resolvedKey.isBlank() || forceRescan) {
+            val candidates = externalFolders.flatMap { folder ->
+                listOfNotNull(appContext.getExternalFilesDir(folder), File(appContext.filesDir, folder))
+            }.distinct()
+            var certFile: File? = null
+            var keyFile: File? = null
+            for (dir in candidates) {
+                for (file in dir.listFiles().orEmpty()) {
+                    if (!file.isFile) continue
+                    when (classifyEntry(file.name) { runCatching { file.inputStream().use(::readHeaderBytes) }.getOrNull() }) {
+                        CredentialRole.CERT -> if (certFile == null) certFile = file
+                        CredentialRole.KEY -> if (keyFile == null) keyFile = file
+                        null -> Unit
+                    }
+                }
+            }
+            if (certFile != null && keyFile != null && (forceRescan || (resolvedCert.isBlank() && resolvedKey.isBlank()))) {
+                resolvedCert = runCatching { FileProvider.getUriForFile(appContext, authority, certFile).toString() }
+                    .getOrDefault(resolvedCert)
+                resolvedKey = runCatching { FileProvider.getUriForFile(appContext, authority, keyFile).toString() }
+                    .getOrDefault(resolvedKey)
+            }
+        }
+        return resolvedCert to resolvedKey
+    }
+
+    private fun importFromAssetsFolder(
+        authority: String,
+        assetFolder: String,
+        internalDirName: String,
+        classifyEntry: (name: String, headerBytes: () -> ByteArray?) -> CredentialRole?
+    ): Pair<String?, String?> {
+        val entries = runCatching { appContext.assets.list(assetFolder).orEmpty() }.getOrDefault(emptyArray())
+        var certName: String? = null
+        var keyName: String? = null
+        for (name in entries) {
+            val role = classifyEntry(name) {
+                runCatching {
+                    appContext.assets.open("$assetFolder/$name").use(::readHeaderBytes)
+                }.getOrNull()
+            }
+            when (role) {
+                CredentialRole.CERT -> if (certName == null) certName = name
+                CredentialRole.KEY -> if (keyName == null) keyName = name
+                null -> Unit
+            }
+        }
+        val destDir = File(appContext.filesDir, "$internalDirName/bundled")
+        if (certName == null || keyName == null) {
+            runCatching { destDir.deleteRecursively() }
+            return null to null
+        }
+
+        if (!destDir.exists()) {
+            runCatching { destDir.mkdirs() }
         }
         fun extractAsset(name: String?): String? {
             if (name == null) return null
             return runCatching {
                 val dest = File(destDir, name)
-                appContext.assets.open("mfi/$name").use { input ->
+                appContext.assets.open("$assetFolder/$name").use { input ->
                     dest.outputStream().use { output ->
                         input.copyTo(output)
                     }
@@ -572,7 +682,13 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 FileProvider.getUriForFile(appContext, authority, dest).toString()
             }.getOrNull()
         }
-        return extractAsset(p7bName) to extractAsset(pk8Name)
+        return extractAsset(certName) to extractAsset(keyName)
+    }
+
+    private fun readHeaderBytes(input: java.io.InputStream): ByteArray? {
+        val buf = ByteArray(512)
+        val count = input.read(buf)
+        return if (count > 0) buf.copyOf(count) else null
     }
 
     companion object {

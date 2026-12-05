@@ -6,4 +6,10 @@
     <external-files-path
         name="carplay_external"
         path="carplay/" />
+    <files-path
+        name="aa_internal"
+        path="aa/" />
+    <external-files-path
+        name="aa_external"
+        path="aa/" />
 </paths>

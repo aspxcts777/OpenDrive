@@ -2,8 +2,6 @@ package com.opendrive.androidauto
 
 import android.media.MediaCodec
 import android.media.MediaFormat
-import android.os.Handler
-import android.os.HandlerThread
 import android.view.Surface
 import com.andrerinas.openheadunit.aap.AapMessageFraming
 import com.andrerinas.openheadunit.utils.AppLog
@@ -33,45 +31,38 @@ class AndroidAutoVideoRenderer(
 
     @Volatile private var running = false
     @Volatile private var surface: Surface? = null
+    @Volatile private var surfaceDirty = false
+    @Volatile private var hasVideoTraffic = false
     @Volatile private var codecType: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264
     @Volatile private var configuredWidth: Int = 1280
     @Volatile private var configuredHeight: Int = 720
     @Volatile private var csd: ByteArray? = null
 
-    private var workerThread: HandlerThread? = null
-    private var workerHandler: Handler? = null
+    private var workerThread: Thread? = null
     private var decoder: MediaCodec? = null
     private var decoderConfigured = false
 
     fun start(codec: AndroidAutoVideoCodec, width: Int, height: Int) {
+        stop()
         synchronized(lock) {
-            stopLocked()
             codecType = codec
             configuredWidth = width.coerceAtLeast(320)
             configuredHeight = height.coerceAtLeast(240)
+            hasVideoTraffic = false
+            surfaceDirty = false
             running = true
-            val thread = HandlerThread("OpenDrive-AA-Video").apply { start() }
-            workerThread = thread
-            workerHandler = Handler(thread.looper)
-            workerHandler?.post(::decodeLoop)
+            workerThread = Thread(::decodeLoop, "OpenDrive-AA-Video").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
     fun setSurface(newSurface: Surface?) {
         synchronized(lock) {
             surface = newSurface
-            if (newSurface != null && running) {
-                workerHandler?.post {
-                    synchronized(lock) {
-                        reconfigureDecoderLocked()
-                    }
-                }
-            } else if (newSurface == null) {
-                workerHandler?.post {
-                    synchronized(lock) {
-                        releaseDecoderLocked()
-                    }
-                }
+            if (running) {
+                surfaceDirty = true
             }
         }
     }
@@ -113,40 +104,59 @@ class AndroidAutoVideoRenderer(
     }
 
     fun stop() {
-        synchronized(lock) {
-            stopLocked()
+        val thread = synchronized(lock) {
+            running = false
+            surfaceDirty = false
+            hasVideoTraffic = false
+            queue.clear()
+            fragmentBuffer.reset()
+            csd = null
+            val current = workerThread
+            workerThread = null
+            current?.interrupt()
+            current
         }
-    }
-
-    private fun stopLocked() {
-        running = false
-        queue.clear()
-        fragmentBuffer.reset()
-        csd = null
-        val thread = workerThread
-        workerThread = null
-        workerHandler = null
-        releaseDecoderLocked()
-        thread?.quitSafely()
+        if (thread != null && Thread.currentThread() !== thread) {
+            runCatching { thread.join(500L) }
+        }
+        synchronized(lock) {
+            releaseDecoderLocked()
+        }
     }
 
     private fun decodeLoop() {
         val info = MediaCodec.BufferInfo()
         while (running) {
+            synchronized(lock) {
+                if (!running) return
+                if (surfaceDirty) {
+                    surfaceDirty = false
+                    if (surface == null) {
+                        releaseDecoderLocked()
+                    } else if (decoderConfigured || csd != null || hasVideoTraffic) {
+                        reconfigureDecoderLocked()
+                    }
+                }
+            }
+
             val item = try {
                 queue.poll(25, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
-                break
+                if (!running) break else continue
             }
 
             if (item != null) {
                 if (item.isConfig) {
                     synchronized(lock) {
+                        if (!running) return
+                        hasVideoTraffic = true
                         csd = item.bytes
                         reconfigureDecoderLocked()
                     }
                 } else {
                     val codec = synchronized(lock) {
+                        if (!running) return
+                        hasVideoTraffic = true
                         if (!decoderConfigured && surface != null) {
                             reconfigureDecoderLocked()
                         }

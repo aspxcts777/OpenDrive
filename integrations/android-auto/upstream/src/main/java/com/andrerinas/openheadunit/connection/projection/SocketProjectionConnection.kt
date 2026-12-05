@@ -46,13 +46,14 @@ class SocketProjectionConnection(
     override val isSingleMessage: Boolean get() = false
 
     override suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
+        val targetIp = ip.trim()
         try {
             if (!transport.isConnected) {
-                if (LoopbackBindPolicy.needsNetworkBinding(ip)) {
+                if (LoopbackBindPolicy.needsNetworkBinding(targetIp)) {
                     bindWifiNetworkIfAvailable()
                 }
                 applyLowLatencySocketOptions()
-                transport.connect(InetSocketAddress(ip, port), 5000)
+                transport.connect(InetSocketAddress(targetIp, port), 5000)
             }
             transport.soTimeout = 10000
             applyLowLatencySocketOptions()
@@ -60,7 +61,7 @@ class SocketProjectionConnection(
             output = transport.getOutputStream()
             true
         } catch (e: IOException) {
-            AppLog.e("Socket connect failed ($ip:$port)", e)
+            AppLog.e("Socket connect failed ($targetIp:$port)", e)
             false
         }
     }
@@ -105,7 +106,12 @@ class SocketProjectionConnection(
                 inp.readFully(buf, 0, length)
                 length
             } else {
-                inp.read(buf, 0, length)
+                val count = inp.read(buf, 0, length)
+                if (count < 0) {
+                    transportBroken = true
+                    disconnect()
+                }
+                count
             }
         } catch (_: SocketTimeoutException) {
             0

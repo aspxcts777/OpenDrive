@@ -81,6 +81,12 @@ class AndroidAutoAudioPipeline(
         }
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
             .coerceAtLeast(8192)
+        val channelCount = if (channelMask == AudioFormat.CHANNEL_OUT_STEREO) 2 else 1
+        val targetBuf = if (channel == Channel.ID_AUD) {
+            maxOf(minBuf * 4, sampleRate * channelCount * 2 * 300 / 1000)
+        } else {
+            minBuf * 2
+        }
         runCatching {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -96,7 +102,7 @@ class AndroidAutoAudioPipeline(
                         .setChannelMask(channelMask)
                         .build()
                 )
-                .setBufferSizeInBytes(minBuf * 2)
+                .setBufferSizeInBytes(targetBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track.play()

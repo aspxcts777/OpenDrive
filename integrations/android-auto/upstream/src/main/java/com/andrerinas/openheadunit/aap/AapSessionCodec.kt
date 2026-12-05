@@ -14,11 +14,17 @@ import java.nio.ByteBuffer
  * Public AAP framing, TLS handshake, encryption, and reassembly bridge over open-headunit's
  * protocol implementation.
  */
-class AapSessionCodec(
+class AapSessionCodec internal constructor(
     private val connection: ProjectionConnection,
     private val ssl: AapSslContext,
-    private val onPeerClose: () -> Unit = {}
+    private val onPeerClose: () -> Unit = {},
+    private val nowMillis: () -> Long = SystemClock::elapsedRealtime
 ) {
+    constructor(
+        connection: ProjectionConnection,
+        ssl: AapSslContext,
+        onPeerClose: () -> Unit = {}
+    ) : this(connection, ssl, onPeerClose, SystemClock::elapsedRealtime)
     data class DecodedMessage(
         val channel: Int,
         val flags: Int,
@@ -55,16 +61,23 @@ class AapSessionCodec(
     var lastFailure: HandshakeFailure = HandshakeFailure.OTHER
         private set
 
+    @Volatile
+    var lastErrorDetail: String? = null
+        private set
+
+    @JvmOverloads
     fun performHandshake(
         major: Int = 1,
         minor: Int = 6,
-        isRetired: () -> Boolean = { false }
+        isRetired: () -> Boolean = { false },
+        onTlsStarted: () -> Unit = {}
     ): AapVersionNegotiation.Result? {
+        lastErrorDetail = null
         val isUsb = connection.type == ProjectionConnection.Type.USB
         if (isUsb) SystemClock.sleep(400)
 
         val frames = HandshakeFrameReader(
-            SystemClock::elapsedRealtime,
+            nowMillis,
             if (isUsb) 100 else 1,
             skipEncryptedFrames = true
         ) { bytes, length, timeout ->
@@ -73,7 +86,7 @@ class AapSessionCodec(
         }
 
         if (isUsb) {
-            val drainDeadline = SystemClock.elapsedRealtime() + 400
+            val drainDeadline = nowMillis() + 400
             try {
                 while (!isRetired() && frames.readFrame(drainDeadline, stopOnIdle = true) != null) {
                     // Drain stale cleartext/encrypted frames from prior session.
@@ -86,26 +99,30 @@ class AapSessionCodec(
 
         val versionReq = Messages.versionRequest(major, minor)
         val attempts = HandshakeMessagePolicy.versionRequests(isUsb)
-        val deadline = SystemClock.elapsedRealtime() + 10_000L
+        val deadline = nowMillis() + 10_000L
         var negotiated: AapVersionNegotiation.Result? = null
 
         for (attempt in 1..attempts) {
             if (isRetired() || !connection.isConnected) return null
-            val remaining = (deadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L)
+            val remaining = (deadline - nowMillis()).coerceAtLeast(1L)
             val sent = connection.sendBlocking(versionReq, versionReq.size, minOf(2000L, remaining).toInt())
             if (sent != versionReq.size) {
                 lastFailure = HandshakeFailure.TRANSPORT_ERROR
+                lastErrorDetail = "Failed to send GAL version request"
                 if (isUsb && attempt < attempts) {
                     SystemClock.sleep(200)
                     continue
                 }
+                AppLog.w("AapSessionCodec: failed to send VersionRequest ($sent/${versionReq.size})")
                 return null
             }
-            val recvDeadline = if (attempt < attempts) minOf(deadline, SystemClock.elapsedRealtime() + 2000L) else deadline
-            while (SystemClock.elapsedRealtime() < recvDeadline && !isRetired()) {
+            val recvDeadline = if (attempt < attempts) minOf(deadline, nowMillis() + 2000L) else deadline
+            while (nowMillis() < recvDeadline && !isRetired()) {
                 val frame = frames.readFrame(recvDeadline) ?: break
                 if (HandshakeMessagePolicy.isTerminalResponse(frame)) {
                     lastFailure = HandshakeFailure.OTHER
+                    lastErrorDetail = "Peer closed session during version negotiation"
+                    AppLog.w("AapSessionCodec: terminal response received during version negotiation")
                     return null
                 }
                 if (HandshakeMessagePolicy.isLateVersionResponse(frame)) {
@@ -115,6 +132,8 @@ class AapSessionCodec(
                         break
                     }
                     lastFailure = HandshakeFailure.OTHER
+                    lastErrorDetail = "Incompatible GAL version (${parsed?.statusName ?: "malformed"})"
+                    AppLog.w("AapSessionCodec: version negotiation rejected (${lastErrorDetail})")
                     return null
                 }
             }
@@ -123,11 +142,16 @@ class AapSessionCodec(
 
         val versionResult = negotiated ?: run {
             lastFailure = HandshakeFailure.PEER_SILENT
+            lastErrorDetail = "No GAL VersionResponse from peer"
+            AppLog.w("AapSessionCodec: timed out waiting for GAL VersionResponse")
             return null
         }
 
-        if (!ssl.performHandshake(connection)) {
+        onTlsStarted()
+        if (!ssl.performHandshake(connection, isRetired)) {
             lastFailure = HandshakeFailure.SSL
+            lastErrorDetail = ssl.lastHandshakeError ?: "TLS handshake failed"
+            AppLog.e("AapSessionCodec: AAP TLS handshake failed: $lastErrorDetail")
             return null
         }
         ssl.postHandshakeReset()
@@ -137,9 +161,12 @@ class AapSessionCodec(
         val written = connection.sendBlocking(statusOk, statusOk.size, 2000)
         if (written != statusOk.size || !writer.activate()) {
             lastFailure = HandshakeFailure.TRANSPORT_ERROR
+            lastErrorDetail = "Failed to send AAP AuthComplete"
+            AppLog.w("AapSessionCodec: $lastErrorDetail ($written/${statusOk.size})")
             return null
         }
         lastFailure = HandshakeFailure.NONE
+        lastErrorDetail = null
         return versionResult
     }
 
