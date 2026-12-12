@@ -154,4 +154,4 @@ cd core && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jn
 
 * **[`xcertplay`](https://github.com/shilapi/xcertplay)** (commit `1298fb3`, tag `1.4.2`, `GPL-3.0`) — Apple CarPlay protocol/session reference and integration (`integrations/carplay/`).
 * **[`open-headunit`](https://github.com/andreknieriem/open-headunit)** (commit `320d0f1`, `AGPL-3.0`) — Android Auto AAP protocol, framing, USB AOA, and Conscrypt TLS transport reference (`integrations/android-auto/`).
-* **Open-Source Attributions:** See [`OPEN_SOURCE_ATTRIBUTIONS.md`](https://www.google.com/search?q=./OPEN_SOURCE_ATTRIBUTIONS.md) for complete upstream details, modifications, combined-work licensing notes, and third-party dependencies.
+* **Open-Source Attributions:** See [`OPEN_SOURCE_ATTRIBUTIONS.md`](./OPEN_SOURCE_ATTRIBUTIONS.md) for complete upstream details, modifications, combined-work licensing notes, and third-party dependencies.
