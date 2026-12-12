@@ -1,1 +1,0 @@
-# Support\n\nFor help, open a GitHub issue with the app version, device model, Android version, connection type, and sanitized logs. Remove personal information, device identifiers, pairing data, and authentication material before sharing. This is a community project; no response time is guaranteed.\n

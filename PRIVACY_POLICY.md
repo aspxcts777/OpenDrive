@@ -1,1 +1,0 @@
-# Privacy Policy\n\nDraft placeholder. Before release, document exactly what data the app collects, processes, stores, transmits, and shares; retention periods; permissions; third-party services; and contact details. Do not claim that the app collects no data until the implementation has been audited.\n

@@ -1,1 +1,0 @@
-# Contributing\n\nBefore contributing, read the project license and all applicable upstream licenses. Open an issue for substantial changes. Include tests, build details, device/Android version information, and a clear description of changes. Never submit credentials, pairing secrets, private keys, or proprietary authentication material.\n

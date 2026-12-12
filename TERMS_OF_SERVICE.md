@@ -1,1 +1,0 @@
-# Terms of Service\n\nDraft placeholder. Define permitted use, user responsibilities, third-party components, prohibited misuse, warranty disclaimer, limitation of liability to the extent permitted by law, termination, governing law, and contact details. Obtain legal review before release.\n
