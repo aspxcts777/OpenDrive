@@ -141,11 +141,12 @@ cd core && cargo ndk -t arm64-v8a -t armeabi-v7a -t x86_64 -o ../app/src/main/jn
 
 ## Privacy, Security & Legal
 
-* **License:** Original OpenDrive code is licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](https://www.google.com/search?q=./LICENSE).
+* **License:** Original OpenDrive code is licensed under **GNU General Public License v3.0 only (`GPL-3.0-only`)** — see [`LICENSE`](./LICENSE).
 * **Privacy & Local Processing:** Audio DSP, video decoding, projection handling, and preferences run locally on device without web cookies or external analytics. Microphone and GPS access are used only for active projection uplinks, GPS reporting, and mic/call DSP bypass. Local keys and certificates are excluded via `.gitignore`. Offline notices are also built into **Settings → Legal, Privacy & Credits**.
-* **Security:** See [`SECURITY.md`](https://www.google.com/search?q=./SECURITY.md) for vulnerability reporting and security guidance.
-* **Safety:** See [`SAFETY_LIABILITY_WAIVER.md`](https://www.google.com/search?q=./SAFETY_LIABILITY_WAIVER.md). Use responsibly and comply with all applicable traffic and driving safety laws—avoid adjusting head-unit settings while driving.
-* **Trademarks & Non-Affiliation:** See [`TRADEMARK_DISCLAIMER.md`](https://www.google.com/search?q=./TRADEMARK_DISCLAIMER.md). OpenDrive is an independent project and is **not** affiliated with, endorsed by, or sponsored by **Apple Inc.** or **Google LLC**.
+* **AI Development Disclosure:** Portions of OpenDrive's codebase, refactoring, DSP tuning, unit tests, and documentation were developed with AI assistance (ai-assisted), with architecture, hardware integration, testing, and final code review directed and verified by the human maintainer. The app itself runs locally without bundled cloud LLM inference.
+* **Security:** See [`SECURITY.md`](./SECURITY.md) for vulnerability reporting and security guidance.
+* **Safety:** See [`SAFETY_LIABILITY_WAIVER.md`](./SAFETY_LIABILITY_WAIVER.md). Use responsibly and comply with all applicable traffic and driving safety laws—avoid adjusting head-unit settings while driving.
+* **Trademarks & Non-Affiliation:** See [`TRADEMARK_DISCLAIMER.md`](./TRADEMARK_DISCLAIMER.md). OpenDrive is an independent project and is **not** affiliated with, endorsed by, or sponsored by **Apple Inc.** or **Google LLC**.
 
 ---
 
