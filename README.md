@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./icon/logo.png" alt="OpenDrive Logo" width="140" />
+  <img src="./icon/OpenDrive.png" alt="OpenDrive Logo" width="140" />
   <br />
   <h1>OpenDrive</h1>
   <p><strong>Android Head-Unit Receiver for Apple CarPlay &amp; Android Auto with Rust/Native Backend, Real-Time Concert Hall DSP, and Full Cockpit Customization</strong></p>
