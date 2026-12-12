@@ -632,6 +632,7 @@ fun SettingsScreen(
                     onCheckedChange = { draft = draft.copy(aaNightMode = it) }
                 )
             }
+            LegalAndCreditsSection(appVersion = "1.0")
         }
     }
 }
