@@ -189,6 +189,9 @@ class WifiP2pGroupManager(
         if (removeGroup && activeChannel != null) {
             removeGroupBlocking(activeChannel)
         }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { activeChannel?.close() }
+        }
         activeThread?.quitSafely()
     }
 
@@ -310,8 +313,9 @@ class WifiP2pGroupManager(
                 continue
             }
             if (!is5Ghz(frequencyMHz)) {
-                throw IOException(
-                    "Wi-Fi P2P created the group at ${frequencyMHz}MHz instead of 5 GHz",
+                Log.w(
+                    TAG,
+                    "Wi-Fi P2P created group at ${frequencyMHz}MHz instead of 5 GHz; continuing on 2.4 GHz",
                 )
             }
 
@@ -336,7 +340,7 @@ class WifiP2pGroupManager(
                     ?: group.owner?.deviceAddress?.takeIf { it.isNotBlank() },
                 interfaceName = interfaceName,
                 hostAddress = hostAddress,
-                bandLabel = "5 GHz",
+                bandLabel = if (is5Ghz(frequencyMHz)) "5 GHz" else "2.4 GHz",
                 backend = WirelessHotspotBackend.WIFI_P2P,
             )
         }
@@ -485,6 +489,9 @@ class WifiP2pGroupManager(
         }
         if (removeGroup && failedChannel != null) {
             removeGroupBlocking(failedChannel)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            runCatching { failedChannel?.close() }
         }
         failedThread?.quitSafely()
     }

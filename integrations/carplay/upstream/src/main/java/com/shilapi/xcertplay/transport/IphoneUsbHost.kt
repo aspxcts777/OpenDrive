@@ -125,8 +125,17 @@ class IphoneUsbHost(
     }
 
     /** Register once for this host instance and close the returned handle to unregister it. */
-    fun registerPermissionReceiver(onResult: (PermissionResult) -> Unit): Closeable =
-        registerReceiver(IntentFilter(permissionAction)) { parsePermissionResult(it)?.let(onResult) }
+    fun registerPermissionReceiver(onResult: (PermissionResult) -> Unit): Closeable {
+        val relayListener: (Intent) -> Unit = { parsePermissionResult(it)?.let(onResult) }
+        CarPlayUsbPermissionRelay.register(permissionAction, relayListener)
+        val dynamicCloseable = registerReceiver(IntentFilter(permissionAction)) {
+            parsePermissionResult(it)?.let(onResult)
+        }
+        return Closeable {
+            CarPlayUsbPermissionRelay.unregister(permissionAction, relayListener)
+            dynamicCloseable.close()
+        }
+    }
 
     /** Register once for this host instance and close the returned handle to unregister it. */
     fun registerAttachReceiver(onAttached: (UsbDevice) -> Unit): Closeable =
@@ -277,12 +286,19 @@ class IphoneUsbHost(
     }
 
     private fun permissionPendingIntent(): PendingIntent {
-        val intent = Intent(permissionAction).setPackage(appContext.packageName)
+        val intent = Intent(appContext, CarPlayUsbPermissionRelay::class.java).apply {
+            action = permissionAction
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         return PendingIntent.getBroadcast(
             appContext,
-            0,
+            permissionAction.hashCode(),
             intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            flags,
         )
     }
 

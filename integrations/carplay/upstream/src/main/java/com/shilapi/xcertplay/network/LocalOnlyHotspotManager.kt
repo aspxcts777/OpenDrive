@@ -338,17 +338,21 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         val channel = try {
             val getter = SoftApConfiguration::class.java.getMethod("getChannel")
             val value = getter.invoke(configuration) as? Number
-                ?: throw IOException("SoftApConfiguration.getChannel returned no channel")
-            requireChannel(
-                value.toInt(),
-                "SoftApConfiguration.getChannel",
-                allowAuto = true,
+            if (value == null) {
+                0
+            } else {
+                requireChannel(
+                    value.toInt(),
+                    "SoftApConfiguration.getChannel",
+                    allowAuto = true,
+                )
+            }
+        } catch (_: ReflectiveOperationException) {
+            android.util.Log.w(
+                "xcertplay-usb",
+                "Android ${Build.VERSION.RELEASE} does not expose SoftApConfiguration.getChannel; using auto (0)",
             )
-        } catch (failure: ReflectiveOperationException) {
-            throw IOException(
-                "Android ${Build.VERSION.RELEASE} does not expose SoftApConfiguration.getChannel",
-                failure,
-            )
+            0
         }
         return channel to readLegacySoftApBandLabel(configuration, channel)
     }
@@ -356,11 +360,12 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private fun readWifiConfigurationChannel(configuration: WifiConfiguration): Int {
         val channel = try {
             WifiConfiguration::class.java.getField("apChannel").getInt(configuration)
-        } catch (failure: ReflectiveOperationException) {
-            throw IOException(
-                "Android ${Build.VERSION.RELEASE} does not expose WifiConfiguration.apChannel",
-                failure,
+        } catch (_: ReflectiveOperationException) {
+            android.util.Log.w(
+                "xcertplay-usb",
+                "Android ${Build.VERSION.RELEASE} does not expose WifiConfiguration.apChannel; using auto (0)",
             )
+            0
         }
         return requireChannel(channel, "WifiConfiguration.apChannel", allowAuto = true)
     }
@@ -693,7 +698,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private fun legacyBandLabel(channel: Int): String = when (channel) {
         in 1..14 -> "2.4 GHz"
         in 32..177 -> "5 GHz"
-        else -> "Unknown band"
+        else -> "Auto"
     }
 
     private fun unquote(value: String?): String? {

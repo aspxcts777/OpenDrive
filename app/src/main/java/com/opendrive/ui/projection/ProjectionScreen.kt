@@ -9,10 +9,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -70,14 +74,31 @@ fun ProjectionScreen(
     val swipeThresholdPx = THREE_FINGER_SWIPE_DISTANCE_DP * density
     val tapSlopPx = THREE_FINGER_TAP_SLOP_DP * density
 
-    // Full-screen projection surface with no docked side buttons; a 3-finger gesture opens Settings.
-    Box(
+    val videoW = when (mode) {
+        ProjectionMode.CARPLAY -> uiState.carPlayState.streamWidth
+        ProjectionMode.ANDROID_AUTO -> uiState.androidAutoState.videoWidth
+    }.coerceAtLeast(1)
+    val videoH = when (mode) {
+        ProjectionMode.CARPLAY -> uiState.carPlayState.streamHeight
+        ProjectionMode.ANDROID_AUTO -> uiState.androidAutoState.videoHeight
+    }.coerceAtLeast(1)
+    val streamAspect = videoW.toFloat() / videoH.toFloat()
+
+    // Full-screen projection surface with aspect-fit sizing; a 3-finger gesture opens Settings.
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(Color.Black),
+        contentAlignment = Alignment.Center
     ) {
+        val containerAspect = if (maxHeight.value > 0f) maxWidth.value / maxHeight.value else streamAspect
+        val surfaceModifier = if (containerAspect > streamAspect) {
+            Modifier.fillMaxHeight().aspectRatio(streamAspect)
+        } else {
+            Modifier.fillMaxWidth().aspectRatio(streamAspect)
+        }
         AndroidView(
-            modifier = Modifier.fillMaxSize(),
+            modifier = surfaceModifier,
             factory = { ctx ->
                 var gestureSequenceActive = false
                 var gestureTracking = false

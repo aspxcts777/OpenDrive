@@ -14,6 +14,8 @@ import com.opendrive.carplay.CarPlayTransportMode
 
 data class OpenDriveSettings(
     val autoConnectUsb: Boolean = true,
+    val concertHallEnabled: Boolean = false,
+    val concertHallIntensity: Float = 0.55f,
     // Vehicle / OEM branding
     val oemName: String = "OpenDrive",
     val oemModel: String = "OpenDrive Receiver",
@@ -38,7 +40,7 @@ data class OpenDriveSettings(
     val aaTransport: AndroidAutoTransportMode = AndroidAutoTransportMode.WIRED_USB,
     val aaServerIp: String = "127.0.0.1",
     val aaServerPort: Int = 5277,
-    val aaResolution: AndroidAutoResolution = AndroidAutoResolution.RES_1280x720,
+    val aaResolution: AndroidAutoResolution = AndroidAutoResolution.AUTO,
     val aaDensityDpi: Int = 160,
     val aaFps: Int = 60,
     val aaCodec: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264,
@@ -135,6 +137,8 @@ class OpenDriveSettingsStore(context: Context) {
         val defaults = OpenDriveSettings()
         return OpenDriveSettings(
             autoConnectUsb = prefs.getBoolean("auto_connect_usb", defaults.autoConnectUsb),
+            concertHallEnabled = prefs.getBoolean("concert_hall_enabled", defaults.concertHallEnabled),
+            concertHallIntensity = prefs.getFloat("concert_hall_intensity", defaults.concertHallIntensity).coerceIn(0f, 1f),
             oemName = prefs.getString("oem_name", defaults.oemName) ?: defaults.oemName,
             oemModel = prefs.getString("oem_model", defaults.oemModel) ?: defaults.oemModel,
             oemIconPath = prefs.getString("oem_icon_path", "").orEmpty(),
@@ -156,7 +160,7 @@ class OpenDriveSettingsStore(context: Context) {
             aaTransport = enumOrDefault(prefs.getString("aa_transport", null), defaults.aaTransport),
             aaServerIp = prefs.getString("aa_server_ip", defaults.aaServerIp) ?: defaults.aaServerIp,
             aaServerPort = prefs.getInt("aa_server_port", defaults.aaServerPort),
-            aaResolution = enumOrDefault(prefs.getString("aa_res", null), defaults.aaResolution),
+            aaResolution = loadAaResolution(defaults.aaResolution),
             aaDensityDpi = prefs.getInt("aa_dpi", defaults.aaDensityDpi),
             aaFps = prefs.getInt("aa_fps", defaults.aaFps),
             aaCodec = enumOrDefault(prefs.getString("aa_codec", null), defaults.aaCodec),
@@ -183,6 +187,8 @@ class OpenDriveSettingsStore(context: Context) {
     fun save(settings: OpenDriveSettings) {
         prefs.edit()
             .putBoolean("auto_connect_usb", settings.autoConnectUsb)
+            .putBoolean("concert_hall_enabled", settings.concertHallEnabled)
+            .putFloat("concert_hall_intensity", settings.concertHallIntensity.coerceIn(0f, 1f))
             .putString("oem_name", settings.oemName)
             .putString("oem_model", settings.oemModel)
             .putString("oem_icon_path", settings.oemIconPath)
@@ -205,6 +211,7 @@ class OpenDriveSettingsStore(context: Context) {
             .putString("aa_server_ip", settings.aaServerIp)
             .putInt("aa_server_port", settings.aaServerPort)
             .putString("aa_res", settings.aaResolution.name)
+            .putBoolean(KEY_AA_AUTO_RES_MIGRATED, true)
             .putInt("aa_dpi", settings.aaDensityDpi)
             .putInt("aa_fps", settings.aaFps)
             .putString("aa_codec", settings.aaCodec.name)
@@ -221,10 +228,28 @@ class OpenDriveSettingsStore(context: Context) {
             .apply()
     }
 
+    private fun loadAaResolution(defaultResolution: AndroidAutoResolution): AndroidAutoResolution {
+        val raw = prefs.getString("aa_res", null)
+        if (!prefs.getBoolean(KEY_AA_AUTO_RES_MIGRATED, false)) {
+            val migrated = if (raw.isNullOrBlank() || raw == AndroidAutoResolution.RES_1280x720.name) {
+                AndroidAutoResolution.AUTO
+            } else {
+                enumOrDefault(raw, defaultResolution)
+            }
+            prefs.edit()
+                .putString("aa_res", migrated.name)
+                .putBoolean(KEY_AA_AUTO_RES_MIGRATED, true)
+                .apply()
+            return migrated
+        }
+        return enumOrDefault(raw, defaultResolution)
+    }
+
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T =
         enumValues<T>().firstOrNull { it.name == raw } ?: fallback
 
     private companion object {
         const val PREFS = "opendrive_settings"
+        const val KEY_AA_AUTO_RES_MIGRATED = "aa_auto_res_migrated"
     }
 }

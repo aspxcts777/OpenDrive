@@ -27,22 +27,38 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.roundToInt
 import com.opendrive.R
+import com.opendrive.androidauto.AndroidAutoDisplayResolver
+import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.carplay.CarPlayResolutionPreset
 import com.opendrive.carplay.CarPlayTransportMode
@@ -57,8 +73,29 @@ fun HomeScreen(
     onStartAndroidAuto: (AndroidAutoTransportMode) -> Unit,
     onRequestUsbPermission: (DetectedUsbDevice) -> Unit,
     onRefreshDevices: () -> Unit,
+    onConcertHallChanged: (enabled: Boolean, intensity: Float) -> Unit = { _, _ -> },
     onOpenSettings: () -> Unit
 ) {
+    var concertHallSliderExpanded by rememberSaveable { mutableStateOf(false) }
+    val keyboardArrowUpIcon = remember {
+        ImageVector.Builder(
+            name = "KeyboardArrowUp",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).apply {
+            path(fill = SolidColor(Color.White)) {
+                moveTo(7.41f, 15.41f)
+                lineTo(12f, 10.83f)
+                lineTo(16.59f, 15.41f)
+                lineTo(18f, 14f)
+                lineTo(12f, 8f)
+                lineTo(6f, 14f)
+                close()
+            }
+        }.build()
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -154,7 +191,7 @@ fun HomeScreen(
         ) {
             val cpResSummary = when (uiState.settings.carPlayResolutionPreset) {
                 CarPlayResolutionPreset.NATIVE ->
-                    "Native ${uiState.detectedScreenWidth}x${uiState.detectedScreenHeight}"
+                    "Auto ${uiState.detectedScreenWidth}x${uiState.detectedScreenHeight}"
                 CarPlayResolutionPreset.CUSTOM ->
                     "${uiState.settings.carPlayWidth}x${uiState.settings.carPlayHeight}"
                 else -> uiState.settings.carPlayResolutionPreset.label
@@ -179,9 +216,19 @@ fun HomeScreen(
                 )
             )
 
+            val aaResSummary = if (uiState.settings.aaResolution == AndroidAutoResolution.AUTO) {
+                val resolved = AndroidAutoDisplayResolver.resolve(
+                    AndroidAutoResolution.AUTO,
+                    uiState.detectedScreenWidth,
+                    uiState.detectedScreenHeight
+                )
+                "Auto ${resolved.width}x${resolved.height}"
+            } else {
+                "${uiState.settings.aaResolution.width}x${uiState.settings.aaResolution.height}"
+            }
             ReceiverCard(
                 title = "Android Auto",
-                subtitle = "Powered by open-headunit · ${uiState.settings.aaResolution.width}x${uiState.settings.aaResolution.height} · ${uiState.settings.aaCodec.name}",
+                subtitle = "Powered by open-headunit · $aaResSummary · ${uiState.settings.aaCodec.name}",
                 badge = "ANDROID AUTO",
                 accentColor = Color(0xFF30D158),
                 modifier = Modifier
@@ -196,7 +243,94 @@ fun HomeScreen(
             )
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Shared Concert Hall DSP bar (CarPlay + Android Auto media output)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xFF141821))
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            val nextEnabled = !uiState.settings.concertHallEnabled
+                            if (nextEnabled) concertHallSliderExpanded = true
+                            onConcertHallChanged(nextEnabled, uiState.settings.concertHallIntensity)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (uiState.settings.concertHallEnabled) {
+                                Color(0xFF8B5CF6)
+                            } else {
+                                Color(0xFF1E293B)
+                            },
+                            contentColor = Color.White
+                        )
+                    ) {
+                        val pct = (uiState.settings.concertHallIntensity * 100).roundToInt()
+                        Text(
+                            text = if (uiState.settings.concertHallEnabled) {
+                                "Concert Hall Effect: On ($pct%)"
+                            } else {
+                                "Concert Hall Effect: Off"
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = "Applies to CarPlay & Android Auto media",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = { concertHallSliderExpanded = !concertHallSliderExpanded }
+                ) {
+                    Icon(
+                        imageVector = keyboardArrowUpIcon,
+                        contentDescription = if (concertHallSliderExpanded) {
+                            "Collapse Concert Hall slider"
+                        } else {
+                            "Expand Concert Hall slider"
+                        },
+                        tint = Color.White,
+                        modifier = Modifier.rotate(if (concertHallSliderExpanded) 0f else 180f)
+                    )
+                }
+            }
+            if (concertHallSliderExpanded) {
+                Slider(
+                    value = uiState.settings.concertHallIntensity,
+                    onValueChange = { value ->
+                        onConcertHallChanged(uiState.settings.concertHallEnabled, value)
+                    },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color(0xFFA78BFA),
+                        activeTrackColor = Color(0xFF8B5CF6),
+                        inactiveTrackColor = Color(0xFF1E293B)
+                    )
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
 
         // Bottom hardware & connection status bar
         Row(

@@ -1,10 +1,16 @@
 package com.opendrive.androidauto
 
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager
+import android.os.Build
+import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.MotionEvent
 import android.view.Surface
+import android.view.WindowManager
 import com.andrerinas.openheadunit.connection.projection.ProjectionConnection
 import com.andrerinas.openheadunit.connection.projection.SocketProjectionConnection
 import com.andrerinas.openheadunit.connection.projection.StandardUsbProjectionConnection
@@ -18,6 +24,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
@@ -28,6 +35,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class AndroidAutoSessionAdapter(
     context: Context,
+    private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
     private val onStageChanged: (stageCode: Int, detail: String, error: String?) -> Unit = { _, _, _ -> }
 ) {
     private val appContext = context.applicationContext
@@ -42,10 +50,14 @@ class AndroidAutoSessionAdapter(
     val state: StateFlow<AndroidAutoAdapterState> = _state.asStateFlow()
 
     private var activeJob: Job? = null
-    private var wirelessManager: AndroidAutoWirelessManager? = null
-    private var protocolRunner: AndroidAutoProtocolRunner? = null
-    private var attachedSurface: Surface? = null
+    @Volatile private var wirelessManager: AndroidAutoWirelessManager? = null
+    @Volatile private var protocolRunner: AndroidAutoProtocolRunner? = null
+    @Volatile private var lastCleanupLatch: java.util.concurrent.CountDownLatch? = null
+    @Volatile private var attachedSurface: Surface? = null
+    @Volatile private var attachedSurfaceWidth: Int = 0
+    @Volatile private var attachedSurfaceHeight: Int = 0
     private var activeConfig: AndroidAutoAdapterConfig = AndroidAutoAdapterConfig()
+    private val lastAoaSwitchAtMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     fun start(config: AndroidAutoAdapterConfig, usbDevice: UsbDevice? = null): Result<Unit> {
         val generation: Int
@@ -64,6 +76,13 @@ class AndroidAutoSessionAdapter(
             oldJob?.cancel()
             oldRunner?.close()
             oldWireless?.close()
+            val resolved = resolveDisplayConfig(config)
+            _state.update {
+                it.copy(
+                    videoWidth = resolved.width,
+                    videoHeight = resolved.height
+                )
+            }
             updateState(
                 running = true,
                 streaming = false,
@@ -73,13 +92,16 @@ class AndroidAutoSessionAdapter(
                 } else {
                     "Starting Android Auto..."
                 },
-                detail = config.transport.name,
+                detail = "${resolved.width}x${resolved.height}@${config.fps} · ${config.transport.name}",
                 errorMessage = null
             )
         }
 
         lifecycleExecutor.execute {
             runCatching { oldRunner?.awaitStopped(2_000L) }
+            if (oldWireless != null) {
+                runCatching { Thread.sleep(200L) }
+            }
             synchronized(lock) {
                 if (generation != generationCounter.get()) return@execute
             }
@@ -110,6 +132,7 @@ class AndroidAutoSessionAdapter(
         val oldJob: Job?
         val oldRunner: AndroidAutoProtocolRunner?
         val oldWireless: AndroidAutoWirelessManager?
+        val cleanupDone = java.util.concurrent.CountDownLatch(1)
         synchronized(lock) {
             generationCounter.incrementAndGet()
             oldJob = activeJob
@@ -118,6 +141,7 @@ class AndroidAutoSessionAdapter(
             activeJob = null
             protocolRunner = null
             wirelessManager = null
+            lastCleanupLatch = cleanupDone
             oldJob?.cancel()
             oldRunner?.close()
             oldWireless?.close()
@@ -131,20 +155,68 @@ class AndroidAutoSessionAdapter(
             )
         }
         lifecycleExecutor.execute {
-            runCatching { oldRunner?.awaitStopped(2_000L) }
+            try {
+                runCatching { oldRunner?.awaitStopped(2_000L) }
+                runCatching { oldWireless?.awaitClosed(1_500L) }
+            } finally {
+                cleanupDone.countDown()
+            }
         }
+    }
+
+    fun awaitStopped(timeoutMillis: Long) {
+        val latch = lastCleanupLatch ?: return
+        runCatching { latch.await(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     fun attachSurface(surface: Surface, width: Int, height: Int) = synchronized(lock) {
         attachedSurface = surface
+        attachedSurfaceWidth = width
+        attachedSurfaceHeight = height
         protocolRunner?.attachSurface(surface)
     }
 
     fun detachSurface(surface: Surface) = synchronized(lock) {
         if (attachedSurface === surface) {
             attachedSurface = null
+            attachedSurfaceWidth = 0
+            attachedSurfaceHeight = 0
             protocolRunner?.attachSurface(null)
         }
+    }
+
+    fun detectNativeDisplaySize(): Pair<Int, Int> {
+        val wm = appContext.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+        if (wm != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm.currentWindowMetrics.bounds
+                if (bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay?.getRealMetrics(metrics)
+                if (metrics.widthPixels > 0 && metrics.heightPixels > 0) {
+                    return metrics.widthPixels to metrics.heightPixels
+                }
+            }
+        }
+        val resMetrics = appContext.resources.displayMetrics
+        if (resMetrics.widthPixels > 0 && resMetrics.heightPixels > 0) {
+            return resMetrics.widthPixels to resMetrics.heightPixels
+        }
+        return 1920 to 1080
+    }
+
+    private fun resolveDisplayConfig(config: AndroidAutoAdapterConfig): AndroidAutoDisplaySpec {
+        val (w, h) = if (attachedSurfaceWidth >= 320 && attachedSurfaceHeight >= 240) {
+            attachedSurfaceWidth to attachedSurfaceHeight
+        } else {
+            detectNativeDisplaySize()
+        }
+        return AndroidAutoDisplayResolver.resolve(config.resolution, w, h)
     }
 
     fun dispatchTouch(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean =
@@ -177,8 +249,13 @@ class AndroidAutoSessionAdapter(
             var target = initialDevice
             while (isActive && generation == generationCounter.get()) {
                 val accessory = UsbDeviceCompat.usbManager(appContext)?.deviceList?.values
-                    ?.firstOrNull { UsbDeviceCompat.isInAccessoryMode(it) && usbMgr.hasPermission(it) }
+                    ?.firstOrNull { UsbDeviceCompat.isInAccessoryMode(it) }
                 if (accessory != null) {
+                    if (!usbMgr.hasPermission(accessory)) {
+                        requestUsbPermissionBestEffort(usbMgr, accessory)
+                        delay(750)
+                        continue
+                    }
                     val conn = StandardUsbProjectionConnection(usbMgr, accessory)
                     if (conn.connect()) {
                         launchRunner(generation, conn, config)
@@ -188,18 +265,30 @@ class AndroidAutoSessionAdapter(
 
                 val candidate = target ?: usbMgr.deviceList.values.firstOrNull {
                     UsbDeviceCompat.isAndroidDevice(it) && usbMgr.hasPermission(it)
+                } ?: usbMgr.deviceList.values.firstOrNull {
+                    UsbDeviceCompat.isAndroidDevice(it)
                 }
-                if (candidate != null && !UsbDeviceCompat.isInAccessoryMode(candidate) && usbMgr.hasPermission(candidate)) {
-                    updateState(
-                        running = true,
-                        streaming = false,
-                        stageCode = AndroidAutoCoreStage.USB_AOA_SWITCHING,
-                        statusText = "Switching Phone to AOA Mode",
-                        detail = UsbDeviceCompat.getUniqueName(candidate),
-                        errorMessage = null
-                    )
-                    UsbAccessoryMode(usbMgr).connectAndSwitch(candidate)
-                    target = null
+                if (candidate != null && !UsbDeviceCompat.isInAccessoryMode(candidate)) {
+                    val nowMs = SystemClock.elapsedRealtime()
+                    val lastAttempt = lastAoaSwitchAtMs[candidate.deviceId] ?: 0L
+                    if (!usbMgr.hasPermission(candidate)) {
+                        if (nowMs - lastAttempt >= 2_500L) {
+                            lastAoaSwitchAtMs[candidate.deviceId] = nowMs
+                            requestUsbPermissionBestEffort(usbMgr, candidate)
+                        }
+                    } else if (nowMs - lastAttempt >= 2_500L) {
+                        lastAoaSwitchAtMs[candidate.deviceId] = nowMs
+                        updateState(
+                            running = true,
+                            streaming = false,
+                            stageCode = AndroidAutoCoreStage.USB_AOA_SWITCHING,
+                            statusText = "Switching Phone to AOA Mode",
+                            detail = UsbDeviceCompat.getUniqueName(candidate),
+                            errorMessage = null
+                        )
+                        UsbAccessoryMode(usbMgr).connectAndSwitch(candidate)
+                        target = null
+                    }
                 }
                 delay(750)
             }
@@ -264,12 +353,14 @@ class AndroidAutoSessionAdapter(
             config = config,
             onStatus = { ssid, ip, status ->
                 if (generation != generationCounter.get()) return@AndroidAutoWirelessManager
-                _state.value = _state.value.copy(
-                    hotspotSsid = ssid ?: _state.value.hotspotSsid,
-                    hotspotIp = ip ?: _state.value.hotspotIp,
-                    statusText = status,
-                    detail = listOfNotNull(ssid, ip).joinToString(" · ")
-                )
+                _state.update { cur ->
+                    cur.copy(
+                        hotspotSsid = ssid ?: cur.hotspotSsid,
+                        hotspotIp = ip ?: cur.hotspotIp,
+                        statusText = status,
+                        detail = listOfNotNull(ssid, ip).joinToString(" · ")
+                    )
+                }
                 onStageChanged(AndroidAutoCoreStage.WAITING_FOR_TRANSPORT, status, null)
             },
             onClientConnected = { socket ->
@@ -311,10 +402,14 @@ class AndroidAutoSessionAdapter(
     }
 
     private fun launchRunner(generation: Int, connection: ProjectionConnection, config: AndroidAutoAdapterConfig) {
+        val resolved = resolveDisplayConfig(config)
+        _state.update { it.copy(videoWidth = resolved.width, videoHeight = resolved.height) }
         val runner = AndroidAutoProtocolRunner(
             context = appContext,
             connection = connection,
             config = config,
+            resolvedDisplay = resolved,
+            mediaPcmFilterFactory = mediaPcmFilterFactory,
             onStage = { stage, status, detail ->
                 if (generation != generationCounter.get()) return@AndroidAutoProtocolRunner
                 updateState(
@@ -328,7 +423,7 @@ class AndroidAutoSessionAdapter(
             },
             onVideoDimensions = { w, h ->
                 if (generation == generationCounter.get()) {
-                    _state.value = _state.value.copy(videoWidth = w, videoHeight = h)
+                    _state.update { it.copy(videoWidth = w, videoHeight = h) }
                 }
             },
             onDisconnected = { reason ->
@@ -372,6 +467,20 @@ class AndroidAutoSessionAdapter(
         }
     }
 
+    private fun requestUsbPermissionBestEffort(usbMgr: UsbManager, device: UsbDevice) {
+        val intent = Intent("${appContext.packageName}.USB_PERMISSION")
+            .setClassName(appContext, "com.opendrive.usb.UsbPermissionReceiver")
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
+        runCatching {
+            val pi = PendingIntent.getBroadcast(appContext, device.deviceId, intent, flags)
+            usbMgr.requestPermission(device, pi)
+        }
+    }
+
     private fun updateState(
         running: Boolean,
         streaming: Boolean,
@@ -380,16 +489,19 @@ class AndroidAutoSessionAdapter(
         detail: String,
         errorMessage: String?
     ) {
-        _state.value = _state.value.copy(
-            running = running,
-            streaming = streaming,
-            stageCode = stageCode,
-            statusText = statusText,
-            detail = detail,
-            videoWidth = activeConfig.resolution.width,
-            videoHeight = activeConfig.resolution.height,
-            errorMessage = errorMessage
-        )
+        _state.update { cur ->
+            val keepVideoSize = stageCode == AndroidAutoCoreStage.STREAMING || streaming
+            cur.copy(
+                running = running,
+                streaming = streaming,
+                stageCode = stageCode,
+                statusText = statusText,
+                detail = detail,
+                videoWidth = if (keepVideoSize && cur.videoWidth > 0) cur.videoWidth else activeConfig.resolution.width,
+                videoHeight = if (keepVideoSize && cur.videoHeight > 0) cur.videoHeight else activeConfig.resolution.height,
+                errorMessage = errorMessage
+            )
+        }
         onStageChanged(stageCode, detail, errorMessage)
     }
 }

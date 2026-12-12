@@ -52,9 +52,10 @@ class AndroidMediaSink(
     private val mediaTap: MediaTap? = null,
     private val onClosed: () -> Unit = {},
     private val audioFocus: AudioFocusSession? = null,
+    private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
 ) : MediaSink {
     private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val defaultSurface = surface
+    @Volatile private var latestSurface: Surface? = surface
     @Volatile private var screenStreamActiveChanged = onScreenStreamActiveChanged
     private val surfaces = ConcurrentHashMap<Int, Surface>()
     private val videoDecoders = ConcurrentHashMap<Int, VideoDecoder>()
@@ -72,6 +73,7 @@ class AndroidMediaSink(
 
     fun setSurface(type: Int, surface: Surface) {
         surfaces[type] = surface
+        if (type == STREAM_TYPE_MAIN_SCREEN) latestSurface = surface
         if (!forwarded(type)) {
             videoDecoders[type]?.setSurface(surface)
             return
@@ -85,6 +87,7 @@ class AndroidMediaSink(
     }
 
     fun clearSurface(type: Int, surface: Surface) {
+        if (type == STREAM_TYPE_MAIN_SCREEN && latestSurface === surface) latestSurface = null
         if (!forwarded(type)) {
             if (surfaces.remove(type, surface)) videoDecoders[type]?.setSurface(null)
             return
@@ -93,6 +96,11 @@ class AndroidMediaSink(
         synchronized(previewLock) {
             if (surfaces.remove(type, surface)) videoDecoders.remove(type)?.apply { setSurface(null) }?.close()
         }
+    }
+
+    /** Requests Android audio focus on behalf of the active host session when enabled. */
+    fun requestAudioFocus() {
+        audioFocus?.requestFromHost()
     }
 
     /** Asks the phone for a random access picture; false when the stream cannot be asked. */
@@ -202,7 +210,7 @@ class AndroidMediaSink(
     private fun videoDecoder(type: Int, midStream: Boolean = false): VideoDecoder =
         videoDecoders.computeIfAbsent(type) {
             VideoDecoder(
-                surfaces[type] ?: defaultSurface,
+                surfaces[type] ?: if (type == STREAM_TYPE_MAIN_SCREEN) latestSurface else null,
                 videoSizes[type]?.first ?: videoWidth,
                 videoSizes[type]?.second ?: videoHeight,
                 preferSoftwareHevcDecoder,
@@ -224,6 +232,7 @@ class AndroidMediaSink(
             mainMediaAudioBufferDurationMs,
             mediaMetricsMonitor,
             mediaTap,
+            mediaPcmFilterFactory,
         ).also {
             audioRenderers[type] = it
         }
@@ -436,8 +445,15 @@ private class VideoDecoder(
                         continue
                     }
                     if (heldFrame != null && outputSurface == null) {
-                        // setSurface unparks; the timeout only bounds a missed wake.
-                        LockSupport.parkNanos(IDLE_WAIT_NS)
+                        // Drain incoming frames while detached so VideoWorkQueue never stalls ScreenStream.
+                        when (val pending = queue.poll(IDLE_WAIT_MS)) {
+                            is VideoJob.Config -> configureDecoder(pending)
+                            is VideoJob.Frame -> {
+                                pending.accessUnit.close()
+                                needsKeyFrame = true
+                            }
+                            VideoJob.Wake, null -> Unit
+                        }
                         continue
                     }
                     when (val job = heldFrame ?: nextJob()) {
@@ -791,7 +807,14 @@ private class AudioRenderer(
     private val mainMediaAudioBufferDurationMs: Int,
     mediaMetricsMonitor: MediaMetricsMonitor?,
     private val mediaTap: MediaTap?,
+    mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))?,
 ) : Closeable {
+    private val mediaPcmFilter: ((ByteArray, Int, Int, Int, Int) -> Unit)? =
+        if (MainMediaAudioBuffer.isMainMedia(format.audioType, format.payloadType)) {
+            mediaPcmFilterFactory?.invoke()
+        } else {
+            null
+        }
     private data class AudioPacket(val rtp: ByteArray, val sample: Int)
 
     private val queue = LinkedBlockingQueue<AudioPacket>(MAX_QUEUED_PACKETS)
@@ -847,6 +870,8 @@ private class AudioRenderer(
 
     override fun close() {
         running = false
+        runCatching { track?.pause() }
+        runCatching { track?.flush() }
         thread.interrupt()
     }
 
@@ -1137,6 +1162,8 @@ private class AudioRenderer(
             applyFadeIn(data, offset, length)
             fadeApplied = true
         }
+        val chCount = if (format.channels >= 2) 2 else 1
+        mediaPcmFilter?.invoke(data, offset, length, format.sampleRate, chCount)
         var written = 0
         while (written < length && running) {
             val writeLength = if (playbackStarted) {

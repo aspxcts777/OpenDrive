@@ -1,5 +1,7 @@
 package com.opendrive.androidauto
 
+import android.graphics.ImageFormat
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
@@ -18,7 +20,8 @@ import java.util.concurrent.TimeUnit
  */
 class AndroidAutoVideoRenderer(
     private val onDimensionsChanged: (width: Int, height: Int) -> Unit = { _, _ -> },
-    private val onFrameRendered: () -> Unit = {}
+    private val onFrameRendered: () -> Unit = {},
+    private val onRequestKeyframe: () -> Unit = {}
 ) {
     private data class QueuedUnit(
         val isConfig: Boolean,
@@ -41,6 +44,7 @@ class AndroidAutoVideoRenderer(
 
     private var workerThread: Thread? = null
     private var decoder: MediaCodec? = null
+    private var parkingReader: ImageReader? = null
     private var decoderConfigured = false
 
     fun start(codec: AndroidAutoVideoCodec, width: Int, height: Int) {
@@ -61,6 +65,9 @@ class AndroidAutoVideoRenderer(
 
     fun setSurface(newSurface: Surface?) {
         synchronized(lock) {
+            if (newSurface === surface && (!running || decoderConfigured)) {
+                return
+            }
             surface = newSurface
             if (running) {
                 surfaceDirty = true
@@ -70,18 +77,21 @@ class AndroidAutoVideoRenderer(
 
     fun submitFragment(flags: Int, isCodecConfig: Boolean, data: ByteArray, offset: Int, size: Int) {
         if (!running) return
-        val isFirst = AapMessageFraming.carriesMessageType(flags)
-        val isLast = AapMessageFraming.isLast(flags)
-        if (isFirst) {
+        val assembled: ByteArray = synchronized(lock) {
+            if (!running) return
+            val isFirst = AapMessageFraming.carriesMessageType(flags)
+            val isLast = AapMessageFraming.isLast(flags)
+            if (isFirst) {
+                fragmentBuffer.reset()
+            }
+            if (size > offset) {
+                fragmentBuffer.write(data, offset, size - offset)
+            }
+            if (!isLast) return
+            val bytes = fragmentBuffer.toByteArray()
             fragmentBuffer.reset()
+            bytes
         }
-        if (size > offset) {
-            fragmentBuffer.write(data, offset, size - offset)
-        }
-        if (!isLast) return
-
-        val assembled = fragmentBuffer.toByteArray()
-        fragmentBuffer.reset()
         if (assembled.isEmpty()) return
 
         if (isCodecConfig) {
@@ -128,16 +138,46 @@ class AndroidAutoVideoRenderer(
     private fun decodeLoop() {
         val info = MediaCodec.BufferInfo()
         while (running) {
+            var needKeyframe = false
             synchronized(lock) {
                 if (!running) return
                 if (surfaceDirty) {
                     surfaceDirty = false
-                    if (surface == null) {
-                        releaseDecoderLocked()
-                    } else if (decoderConfigured || csd != null || hasVideoTraffic) {
-                        reconfigureDecoderLocked()
+                    val target = surface
+                    val activeCodec = decoder
+                    if (target == null) {
+                        if (decoderConfigured && activeCodec != null) {
+                            val swapped = runCatching {
+                                val park = ensureParkingSurfaceLocked() ?: return@runCatching false
+                                activeCodec.setOutputSurface(park)
+                                true
+                            }.getOrDefault(false)
+                            if (!swapped) {
+                                releaseDecoderLocked()
+                            }
+                        }
+                    } else {
+                        if (decoderConfigured && activeCodec != null) {
+                            val swapped = runCatching {
+                                activeCodec.setOutputSurface(target)
+                                true
+                            }.getOrDefault(false)
+                            if (swapped) {
+                                drainParkingLocked()
+                            } else {
+                                releaseDecoderLocked()
+                                reconfigureDecoderLocked()
+                                if (hasVideoTraffic) needKeyframe = true
+                            }
+                        } else if (csd != null || hasVideoTraffic) {
+                            reconfigureDecoderLocked()
+                            if (hasVideoTraffic) needKeyframe = true
+                        }
                     }
                 }
+            }
+            if (needKeyframe) {
+                onRequestKeyframe()
             }
 
             val item = try {
@@ -151,8 +191,11 @@ class AndroidAutoVideoRenderer(
                     synchronized(lock) {
                         if (!running) return
                         hasVideoTraffic = true
+                        val unchanged = decoderConfigured && csd != null && csd.contentEquals(item.bytes)
                         csd = item.bytes
-                        reconfigureDecoderLocked()
+                        if (!unchanged && surface != null) {
+                            reconfigureDecoderLocked()
+                        }
                     }
                 } else {
                     val codec = synchronized(lock) {
@@ -204,10 +247,37 @@ class AndroidAutoVideoRenderer(
 
     private fun releaseDecoderLocked() {
         decoderConfigured = false
-        val codec = decoder ?: return
+        val codec = decoder
         decoder = null
-        runCatching { codec.stop() }
-        runCatching { codec.release() }
+        if (codec != null) {
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
+        }
+        val reader = parkingReader
+        parkingReader = null
+        if (reader != null) {
+            runCatching { reader.close() }
+        }
+    }
+
+    private fun ensureParkingSurfaceLocked(): Surface? {
+        val existing = parkingReader
+        if (existing != null) return existing.surface
+        val w = configuredWidth.coerceAtLeast(320)
+        val h = configuredHeight.coerceAtLeast(240)
+        return runCatching {
+            ImageReader.newInstance(w, h, ImageFormat.PRIVATE, 4).also { parkingReader = it }.surface
+        }.getOrNull()
+    }
+
+    private fun drainParkingLocked() {
+        val reader = parkingReader ?: return
+        runCatching {
+            while (true) {
+                val img = reader.acquireLatestImage() ?: break
+                img.close()
+            }
+        }
     }
 
     private fun feedInput(codec: MediaCodec, bytes: ByteArray, ptsUs: Long) {
@@ -225,6 +295,14 @@ class AndroidAutoVideoRenderer(
             }
         }.onFailure { err ->
             AppLog.w("AndroidAutoVideoRenderer: input queue error: ${err.message}")
+            if (running && (err is IllegalStateException || err is MediaCodec.CodecException)) {
+                synchronized(lock) {
+                    if (decoder === codec) {
+                        releaseDecoderLocked()
+                        onRequestKeyframe()
+                    }
+                }
+            }
         }
     }
 
@@ -234,8 +312,16 @@ class AndroidAutoVideoRenderer(
             while (idx >= 0 || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val fmt = codec.outputFormat
-                    val w = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                    val h = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    val w = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
+                        fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                    } else {
+                        fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    }
+                    val h = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
+                        fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                    } else {
+                        fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    }
                     if (w > 0 && h > 0) {
                         configuredWidth = w
                         configuredHeight = h
@@ -243,12 +329,24 @@ class AndroidAutoVideoRenderer(
                     }
                 } else if (idx >= 0) {
                     codec.releaseOutputBuffer(idx, true)
-                    onFrameRendered()
+                    if (surface == null) {
+                        synchronized(lock) { drainParkingLocked() }
+                    } else {
+                        onFrameRendered()
+                    }
                 }
                 idx = codec.dequeueOutputBuffer(info, 0L)
             }
         }.onFailure { err ->
             AppLog.w("AndroidAutoVideoRenderer: output drain error: ${err.message}")
+            if (running && (err is IllegalStateException || err is MediaCodec.CodecException)) {
+                synchronized(lock) {
+                    if (decoder === codec) {
+                        releaseDecoderLocked()
+                        onRequestKeyframe()
+                    }
+                }
+            }
         }
     }
 

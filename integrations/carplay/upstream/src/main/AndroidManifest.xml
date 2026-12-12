@@ -48,6 +48,10 @@
             android:permission="android.permission.BIND_VPN_SERVICE"
             android:exported="false" />
 
+        <receiver
+            android:name="com.shilapi.xcertplay.transport.CarPlayUsbPermissionRelay"
+            android:exported="false" />
+
         <service
             android:name="com.shilapi.xcertplay.media.CarPlayMediaSessionService"
             android:exported="true"

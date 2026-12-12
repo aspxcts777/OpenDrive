@@ -98,5 +98,7 @@ data class CarPlayAdapterState(
     val hotspotSsid: String? = null,
     val hotspotAddress: String? = null,
     val peerName: String? = null,
+    val streamWidth: Int = 1920,
+    val streamHeight: Int = 1080,
     val errorMessage: String? = null
 )

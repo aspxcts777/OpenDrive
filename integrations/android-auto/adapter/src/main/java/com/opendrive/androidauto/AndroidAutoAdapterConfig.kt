@@ -1,5 +1,7 @@
 package com.opendrive.androidauto
 
+import com.andrerinas.openheadunit.aap.protocol.proto.Control
+
 enum class AndroidAutoTransportMode {
     WIRED_USB,
     WIRELESS_NATIVE,
@@ -17,17 +19,91 @@ enum class AndroidAutoHotspotMode {
     MANUAL
 }
 
-enum class AndroidAutoResolution(val width: Int, val height: Int) {
+enum class AndroidAutoResolution(
+    val width: Int,
+    val height: Int,
+    val label: String = "${width}x${height}"
+) {
+    AUTO(0, 0, "Auto (Screen Native)"),
     RES_800x480(800, 480),
     RES_1280x720(1280, 720),
     RES_1920x1080(1920, 1080)
+}
+
+data class AndroidAutoDisplaySpec(
+    val width: Int,
+    val height: Int,
+    val codecResolution: Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType
+)
+
+object AndroidAutoDisplayResolver {
+    fun resolve(
+        preset: AndroidAutoResolution,
+        screenWidth: Int,
+        screenHeight: Int
+    ): AndroidAutoDisplaySpec = when (preset) {
+        AndroidAutoResolution.RES_800x480 -> AndroidAutoDisplaySpec(
+            width = 800,
+            height = 480,
+            codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
+        )
+        AndroidAutoResolution.RES_1280x720 -> AndroidAutoDisplaySpec(
+            width = 1280,
+            height = 720,
+            codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
+        )
+        AndroidAutoResolution.RES_1920x1080 -> AndroidAutoDisplaySpec(
+            width = 1920,
+            height = 1080,
+            codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1920x1080
+        )
+        AndroidAutoResolution.AUTO -> resolveForDisplay(screenWidth, screenHeight)
+    }
+
+    private fun resolveForDisplay(screenWidth: Int, screenHeight: Int): AndroidAutoDisplaySpec {
+        val w = screenWidth.coerceAtLeast(320)
+        val h = screenHeight.coerceAtLeast(240)
+        return if (h > w) {
+            if (w >= 1080 && h >= 1920) {
+                AndroidAutoDisplaySpec(
+                    width = 1080,
+                    height = 1920,
+                    codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1080x1920
+                )
+            } else {
+                AndroidAutoDisplaySpec(
+                    width = 720,
+                    height = 1280,
+                    codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._720x1280
+                )
+            }
+        } else {
+            when {
+                w >= 1600 && h >= 900 -> AndroidAutoDisplaySpec(
+                    width = 1920,
+                    height = 1080,
+                    codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1920x1080
+                )
+                w >= 1024 && h >= 600 -> AndroidAutoDisplaySpec(
+                    width = 1280,
+                    height = 720,
+                    codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
+                )
+                else -> AndroidAutoDisplaySpec(
+                    width = 800,
+                    height = 480,
+                    codecResolution = Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
+                )
+            }
+        }
+    }
 }
 
 data class AndroidAutoAdapterConfig(
     val transport: AndroidAutoTransportMode = AndroidAutoTransportMode.WIRED_USB,
     val targetIp: String = "127.0.0.1",
     val targetPort: Int = 5277,
-    val resolution: AndroidAutoResolution = AndroidAutoResolution.RES_1280x720,
+    val resolution: AndroidAutoResolution = AndroidAutoResolution.AUTO,
     val densityDpi: Int = 160,
     val fps: Int = 60,
     val codec: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264,

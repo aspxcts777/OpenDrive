@@ -39,7 +39,7 @@ class AndroidCarPlayLocationProvider(
             add(LocationManager.FUSED_PROVIDER)
         }
         add(LocationManager.NETWORK_PROVIDER)
-    }.filter { it in locationManager.allProviders }
+    }.filter { it in locationManager?.allProviders.orEmpty() }
     private val latestFixes = ConcurrentHashMap<String, Location>()
     private val listener = object : LocationListener {
         override fun onLocationChanged(location: Location) {
@@ -72,11 +72,12 @@ class AndroidCarPlayLocationProvider(
         if (started) {
             true
         } else {
-            seedLastKnownLocations()
+            val mgr = locationManager ?: return@synchronized false
+            seedLastKnownLocations(mgr)
             var subscribedProviders = 0
             for (provider in preferredProviders) {
                 try {
-                    locationManager.requestLocationUpdates(
+                    mgr.requestLocationUpdates(
                         provider,
                         UPDATE_INTERVAL_MILLIS,
                         MIN_DISTANCE_METERS,
@@ -98,10 +99,10 @@ class AndroidCarPlayLocationProvider(
     }
 
     @SuppressLint("MissingPermission")
-    private fun seedLastKnownLocations() {
+    private fun seedLastKnownLocations(mgr: LocationManager) {
         for (provider in preferredProviders) {
             val location = try {
-                locationManager.getLastKnownLocation(provider)
+                mgr.getLastKnownLocation(provider)
             } catch (error: Exception) {
                 Log.w(TAG, "Could not read last known location from $provider", error)
                 null
@@ -122,12 +123,12 @@ class AndroidCarPlayLocationProvider(
         }
         if (!shouldUnregister) return
         try {
-            locationManager.removeUpdates(listener)
+            locationManager?.removeUpdates(listener)
         } catch (_: Exception) {
             // Already unregistered.
         }
         if (gnssRegistered) {
-            runCatching { locationManager.unregisterGnssStatusCallback(gnssCallback) }
+            runCatching { locationManager?.unregisterGnssStatusCallback(gnssCallback) }
             gnssRegistered = false
         }
         satellites = null
@@ -135,8 +136,9 @@ class AndroidCarPlayLocationProvider(
 
     @SuppressLint("MissingPermission")
     private fun registerGnssStatus() {
+        val mgr = locationManager ?: return
         gnssRegistered = try {
-            locationManager.registerGnssStatusCallback(gnssCallback, Handler(Looper.getMainLooper()))
+            mgr.registerGnssStatusCallback(gnssCallback, Handler(Looper.getMainLooper()))
         } catch (error: Exception) {
             Log.w(TAG, "Satellite status unavailable; satellites used fall back", error)
             false

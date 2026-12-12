@@ -156,6 +156,7 @@ class AapSessionCodec internal constructor(
         }
         ssl.postHandshakeReset()
         ssl.onPeerClose = onPeerClose
+        ssl.setControlRecordListener { writer.flushControl() }
 
         val statusOk = Messages.statusOk
         val written = connection.sendBlocking(statusOk, statusOk.size, 2000)

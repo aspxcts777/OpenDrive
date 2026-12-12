@@ -15,6 +15,7 @@ import android.os.Build
 import android.util.Log
 import java.io.Closeable
 import java.util.concurrent.Executor
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Android USB Host discovery and authorization for a configured CH341 identity.
@@ -71,6 +72,8 @@ class Ch341UsbHost(
 
     /** Register once for this host instance and close the returned handle to unregister it. */
     fun registerPermissionReceiver(onResult: (PermissionResult) -> Unit): Closeable {
+        val relayListener: (Intent) -> Unit = { parsePermissionResult(it)?.let(onResult) }
+        CarPlayUsbPermissionRelay.register(permissionAction, relayListener)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 parsePermissionResult(intent)?.let(onResult)
@@ -82,7 +85,13 @@ class Ch341UsbHost(
         } else {
             appContext.registerReceiver(receiver, filter)
         }
-        return Closeable { appContext.unregisterReceiver(receiver) }
+        val registered = AtomicBoolean(true)
+        return Closeable {
+            CarPlayUsbPermissionRelay.unregister(permissionAction, relayListener)
+            if (registered.compareAndSet(true, false)) {
+                runCatching { appContext.unregisterReceiver(receiver) }
+            }
+        }
     }
 
     /** Opens and claims bulk endpoints on [executor], never on the caller thread. */
@@ -120,12 +129,19 @@ class Ch341UsbHost(
     }
 
     private fun permissionPendingIntent(): PendingIntent {
-        val intent = Intent(permissionAction).setPackage(appContext.packageName)
+        val intent = Intent(appContext, CarPlayUsbPermissionRelay::class.java).apply {
+            action = permissionAction
+        }
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+        } else {
+            PendingIntent.FLAG_UPDATE_CURRENT
+        }
         return PendingIntent.getBroadcast(
             appContext,
-            0,
+            permissionAction.hashCode(),
             intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            flags,
         )
     }
 

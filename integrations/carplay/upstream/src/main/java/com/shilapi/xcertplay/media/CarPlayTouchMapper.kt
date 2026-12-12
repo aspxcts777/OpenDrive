@@ -38,15 +38,20 @@ object CarPlayTouchMapper {
             (event.x < rect[0] || event.x > rect[0] + rect[2] || event.y < rect[1] || event.y > rect[1] + rect[3])
         ) return emptyList()
         val contacts = ArrayList<AirPlayContact>(count)
-        for (index in 0 until count) {
+        for (index in 0 until event.pointerCount) {
+            val pointerId = event.getPointerId(index)
+            if (pointerId !in 0 until MAX_CONTACTS && contacts.size >= MAX_CONTACTS) continue
+            val slotId = if (pointerId in 0 until MAX_CONTACTS) pointerId else contacts.size
+            if (contacts.any { it.id == slotId }) continue
             contacts.add(
                 AirPlayContact(
-                    id = index,
+                    id = slotId,
                     x = ((event.getX(index) - rect[0]) / rect[2]).coerceIn(0.0, 1.0),
                     y = ((event.getY(index) - rect[1]) / rect[3]).coerceIn(0.0, 1.0),
                     down = !allUp && index != liftedIndex,
                 ),
             )
+            if (contacts.size >= MAX_CONTACTS) break
         }
         return contacts
     }

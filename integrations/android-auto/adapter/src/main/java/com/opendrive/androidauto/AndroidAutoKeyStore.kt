@@ -34,6 +34,38 @@ object AndroidAutoKeyStore {
     private const val KEY_CERT_B64 = "aa_cert_der_b64"
     private const val KEY_PRIV_B64 = "aa_priv_pkcs8_b64"
 
+    fun validateCredentials(
+        context: Context,
+        certUri: String,
+        keyUri: String
+    ): Result<Unit> = runCatching {
+        require(certUri.isNotBlank()) { "Select an Android Auto certificate file" }
+        require(keyUri.isNotBlank()) { "Select an Android Auto private key file" }
+        val certBytes = context.contentResolver.openInputStream(Uri.parse(certUri))?.use { it.readBytes() }
+            ?: error("Cannot open Android Auto certificate URI")
+        val keyBytes = context.contentResolver.openInputStream(Uri.parse(keyUri))?.use { it.readBytes() }
+            ?: error("Cannot open Android Auto private key URI")
+        val chain = SingleKeyKeyManager.parseCertificateChain(certBytes)
+        val leaf = chain.firstOrNull() ?: error("No X.509 certificate found in file")
+        val priv = parseFlexiblePrivateKey(keyBytes)
+        val sigAlg = when (priv.algorithm.uppercase()) {
+            "EC", "ECDSA" -> "SHA256withECDSA"
+            else -> "SHA256withRSA"
+        }
+        val probe = "opendrive-key-check".toByteArray()
+        val sig = java.security.Signature.getInstance(sigAlg).run {
+            initSign(priv)
+            update(probe)
+            sign()
+        }
+        val verified = java.security.Signature.getInstance(sigAlg).run {
+            initVerify(leaf.publicKey)
+            update(probe)
+            verify(sig)
+        }
+        require(verified) { "Certificate public key does not match private key" }
+    }
+
     fun loadKeyManager(
         context: Context,
         certUri: String,

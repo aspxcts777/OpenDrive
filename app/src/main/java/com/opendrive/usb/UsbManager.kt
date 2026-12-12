@@ -79,8 +79,8 @@ class UsbManager(context: Context) {
     fun requestPermission(device: UsbDevice) {
         val mgr = systemUsb ?: return
         if (mgr.hasPermission(device)) return
-        val intent = Intent(UsbPermissionReceiver.ACTION_USB_PERMISSION).apply {
-            setPackage(appContext.packageName)
+        val intent = Intent(appContext, UsbPermissionReceiver::class.java).apply {
+            action = UsbPermissionReceiver.ACTION_USB_PERMISSION
         }
         val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             PendingIntent.FLAG_MUTABLE or PendingIntent.FLAG_UPDATE_CURRENT

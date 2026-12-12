@@ -41,6 +41,7 @@ import com.shilapi.xcertplay.vehicle.VehicleLocationProvider
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.concurrent.Executors
@@ -52,6 +53,8 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class CarPlaySessionAdapter(
     context: Context,
+    private val onOemHomeRequested: () -> Unit = {},
+    private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
     private val onStageChanged: (stageCode: Int, detail: String, error: String?) -> Unit = { _, _, _ -> }
 ) {
     private val appContext = context.applicationContext
@@ -65,7 +68,7 @@ class CarPlaySessionAdapter(
     private val _state = MutableStateFlow(CarPlayAdapterState())
     val state: StateFlow<CarPlayAdapterState> = _state.asStateFlow()
 
-    private var controller: CarPlayController? = null
+    @Volatile private var controller: CarPlayController? = null
     private var mediaSink: AndroidMediaSink? = null
     private var audioFocus: AndroidMediaSink.AudioFocusSession? = null
     private var locationSource: AndroidCarPlayLocationProvider? = null
@@ -73,13 +76,14 @@ class CarPlaySessionAdapter(
     private var attachedSurface: Surface? = null
     private var attachedSurfaceWidth: Int = 0
     private var attachedSurfaceHeight: Int = 0
-    private var streamWidth: Int = 1920
-    private var streamHeight: Int = 1080
+    @Volatile private var streamWidth: Int = 1920
+    @Volatile private var streamHeight: Int = 1080
     private var activeMfiMode: CarPlayMfiMode = CarPlayMfiMode.LOCAL_FILES
 
     private fun createSessionListener(generation: Int) = object : AirPlaySessionListener {
         override fun onSessionActive(session: AirPlaySession) {
             if (generation != generationCounter.get()) return
+            mediaSink?.requestAudioFocus()
             updateState(
                 running = true,
                 streaming = true,
@@ -92,6 +96,7 @@ class CarPlaySessionAdapter(
 
         override fun onSessionEnded(session: AirPlaySession) {
             if (generation != generationCounter.get()) return
+            if (_state.value.stageCode == CarPlayCoreStage.FAILED) return
             updateState(
                 running = controller?.isClosed() == false,
                 streaming = false,
@@ -104,8 +109,9 @@ class CarPlaySessionAdapter(
 
         override fun onTransportError(message: String) {
             if (generation != generationCounter.get()) return
+            releaseActiveResourcesAsync()
             updateState(
-                running = controller?.isClosed() == false,
+                running = false,
                 streaming = false,
                 stageCode = CarPlayCoreStage.FAILED,
                 statusText = "CarPlay Transport Error",
@@ -116,13 +122,19 @@ class CarPlaySessionAdapter(
 
         override fun onDeviceInfo(session: AirPlaySession, info: AirPlayDeviceInfo) {
             if (generation != generationCounter.get()) return
-            _state.value = _state.value.copy(
-                peerName = info.name ?: info.model ?: info.deviceId
-            )
+            _state.update { it.copy(peerName = info.name ?: info.model ?: info.deviceId) }
+        }
+
+        override fun onHostUiRequested(session: AirPlaySession) {
+            if (generation != generationCounter.get()) return
+            onOemHomeRequested()
         }
     }
 
-    fun start(config: CarPlayAdapterConfig): Result<Unit> {
+    fun start(
+        config: CarPlayAdapterConfig,
+        beforeStartWait: (() -> Unit)? = null
+    ): Result<Unit> {
         val preflight = runCatching {
             if (config.mfiMode == CarPlayMfiMode.LOCAL_FILES) {
                 require(config.localMfiCertificateUri.isNotBlank() && config.localMfiPrivateKeyUri.isNotBlank()) {
@@ -167,8 +179,6 @@ class CarPlaySessionAdapter(
             val resolvedDisplay = resolveDisplayConfig(config)
             streamWidth = resolvedDisplay.widthPixels
             streamHeight = resolvedDisplay.heightPixels
-            oldController?.sendTouch(emptyList())
-            oldController?.close()
             updateState(
                 running = true,
                 streaming = false,
@@ -184,6 +194,7 @@ class CarPlaySessionAdapter(
         }
 
         lifecycleExecutor.execute {
+            runCatching { beforeStartWait?.invoke() }
             closeResourcesBlocking(oldController, oldSink, oldLocationProvider, oldLocationSource)
             synchronized(lock) {
                 if (generation != generationCounter.get()) return@execute
@@ -211,16 +222,29 @@ class CarPlaySessionAdapter(
                 videoHeight = resolvedDisplay.heightPixels,
                 preferSoftwareHevcDecoder = config.preferSoftwareHevc,
                 audioFocus = focus,
+                mediaPcmFilterFactory = mediaPcmFilterFactory,
                 onScreenStreamActiveChanged = { type, active ->
-                    if (type == STREAM_TYPE_MAIN_SCREEN && active && generation == generationCounter.get()) {
-                        updateState(
-                            running = true,
-                            streaming = true,
-                            stageCode = CarPlayCoreStage.STREAMING,
-                            statusText = "Apple CarPlay Streaming",
-                            detail = "${resolvedDisplay.widthPixels}x${resolvedDisplay.heightPixels}@${resolvedDisplay.fps}",
-                            errorMessage = null
-                        )
+                    if (type == STREAM_TYPE_MAIN_SCREEN && generation == generationCounter.get()) {
+                        if (active) {
+                            mediaSink?.requestAudioFocus()
+                            updateState(
+                                running = true,
+                                streaming = true,
+                                stageCode = CarPlayCoreStage.STREAMING,
+                                statusText = "Apple CarPlay Streaming",
+                                detail = "${resolvedDisplay.widthPixels}x${resolvedDisplay.heightPixels}@${resolvedDisplay.fps}",
+                                errorMessage = null
+                            )
+                        } else if (_state.value.streaming) {
+                            updateState(
+                                running = controller?.isClosed() == false,
+                                streaming = false,
+                                stageCode = _state.value.stageCode,
+                                statusText = _state.value.statusText,
+                                detail = _state.value.detail,
+                                errorMessage = _state.value.errorMessage
+                            )
+                        }
                     }
                 }
             )
@@ -431,6 +455,30 @@ class CarPlaySessionAdapter(
             client.protocolMajor()
         }
 
+    private fun releaseActiveResourcesAsync() {
+        val oldController: CarPlayController?
+        val oldSink: AndroidMediaSink?
+        val oldLocationProvider: VehicleLocationProvider?
+        val oldLocationSource: AndroidCarPlayLocationProvider?
+        synchronized(lock) {
+            oldController = controller
+            oldSink = mediaSink
+            oldLocationProvider = locationProvider
+            oldLocationSource = locationSource
+            controller = null
+            mediaSink = null
+            locationProvider = null
+            locationSource = null
+            audioFocus = null
+            oldController?.close()
+        }
+        if (oldController != null || oldSink != null || oldLocationProvider != null || oldLocationSource != null) {
+            lifecycleExecutor.execute {
+                closeResourcesBlocking(oldController, oldSink, oldLocationProvider, oldLocationSource)
+            }
+        }
+    }
+
     private fun closeResourcesBlocking(
         oldController: CarPlayController?,
         oldSink: AndroidMediaSink?,
@@ -510,12 +558,16 @@ class CarPlaySessionAdapter(
                 detail = "Initializing Wi-Fi P2P / Hotspot",
                 errorMessage = null
             )
-            is CarPlayStatus.HotspotReady -> _state.value = _state.value.copy(
-                hotspotSsid = status.ssid,
-                hotspotAddress = status.address,
-                detail = "${status.backend}: ${status.ssid} (${status.band} ch ${status.channel})"
-            ).also {
-                onStageChanged(CarPlayCoreStage.STARTING_WIRELESS, it.detail, null)
+            is CarPlayStatus.HotspotReady -> {
+                val hotspotDetail = "${status.backend}: ${status.ssid} (${status.band} ch ${status.channel})"
+                _state.update {
+                    it.copy(
+                        hotspotSsid = status.ssid,
+                        hotspotAddress = status.address,
+                        detail = hotspotDetail
+                    )
+                }
+                onStageChanged(CarPlayCoreStage.STARTING_WIRELESS, hotspotDetail, null)
             }
             CarPlayStatus.WaitingForPairedIphone,
             CarPlayStatus.WaitingForIphone,
@@ -574,14 +626,17 @@ class CarPlaySessionAdapter(
                 detail = "Waiting for reconnect",
                 errorMessage = null
             )
-            is CarPlayStatus.Failed -> updateState(
-                running = false,
-                streaming = false,
-                stageCode = CarPlayCoreStage.FAILED,
-                statusText = "CarPlay Failed",
-                detail = status.message,
-                errorMessage = status.message
-            )
+            is CarPlayStatus.Failed -> {
+                releaseActiveResourcesAsync()
+                updateState(
+                    running = false,
+                    streaming = false,
+                    stageCode = CarPlayCoreStage.FAILED,
+                    statusText = "CarPlay Failed",
+                    detail = status.message,
+                    errorMessage = status.message
+                )
+            }
         }
     }
 
@@ -593,14 +648,18 @@ class CarPlaySessionAdapter(
         detail: String,
         errorMessage: String?
     ) {
-        _state.value = _state.value.copy(
-            running = running,
-            streaming = streaming,
-            stageCode = stageCode,
-            statusText = statusText,
-            detail = detail,
-            errorMessage = errorMessage
-        )
+        _state.update {
+            it.copy(
+                running = running,
+                streaming = streaming,
+                stageCode = stageCode,
+                statusText = statusText,
+                detail = detail,
+                streamWidth = streamWidth,
+                streamHeight = streamHeight,
+                errorMessage = errorMessage
+            )
+        }
         onStageChanged(stageCode, detail, errorMessage)
     }
 

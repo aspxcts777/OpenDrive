@@ -44,6 +44,8 @@ class AndroidAutoProtocolRunner(
     private val context: Context,
     private val connection: ProjectionConnection,
     private val config: AndroidAutoAdapterConfig,
+    private val resolvedDisplay: AndroidAutoDisplaySpec = AndroidAutoDisplayResolver.resolve(config.resolution, 1920, 1080),
+    private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
     private val onStage: (stageCode: Int, statusText: String, detail: String) -> Unit,
     private val onVideoDimensions: (width: Int, height: Int) -> Unit,
     private val onDisconnected: (reason: String?) -> Unit
@@ -53,13 +55,43 @@ class AndroidAutoProtocolRunner(
     private val closedByCaller = AtomicBoolean(false)
     @Volatile private var peerStopReason: String? = null
     private val mediaSessionIds = ConcurrentHashMap<Int, Int>()
+    private val loggedAudioChannels = ConcurrentHashMap.newKeySet<Int>()
     private val micSessionCounter = AtomicInteger(1)
+    private val keyframeResetInFlight = AtomicBoolean(false)
     @Volatile private var activeMicSessionId: Int = 0
     @Volatile private var nightModeEnabled: Boolean = config.nightMode
 
-    private val audioPipeline = AndroidAutoAudioPipeline(context, config.audioFocusEnabled)
+    private val loopbackTcp = AndroidAutoAudioFraming.isLoopbackTcp(config.transport, config.targetIp)
+    private val audioPipeline = AndroidAutoAudioPipeline(
+        context = context,
+        focusEnabled = AndroidAutoAudioFraming.shouldRequestOsAudioFocus(
+            audioFocusEnabled = config.audioFocusEnabled,
+            transport = config.transport,
+            targetIp = config.targetIp
+        ),
+        bypassSameDeviceLoopbackMix = loopbackTcp,
+        mediaPcmFilterFactory = mediaPcmFilterFactory
+    )
     private val videoRenderer = AndroidAutoVideoRenderer(
-        onDimensionsChanged = onVideoDimensions
+        onDimensionsChanged = onVideoDimensions,
+        onRequestKeyframe = {
+            if (running.get() && keyframeResetInFlight.compareAndSet(false, true)) {
+                enqueueSend(VideoFocusEvent(gain = false, unsolicited = true, channel = Channel.ID_VID))
+                val posted = sendHandler?.postDelayed({
+                    try {
+                        if (running.get()) {
+                            enqueueSend(VideoFocusEvent(gain = true, unsolicited = true, channel = Channel.ID_VID))
+                        }
+                    } finally {
+                        keyframeResetInFlight.set(false)
+                    }
+                }, 60L) ?: false
+                if (!posted) {
+                    keyframeResetInFlight.set(false)
+                    enqueueSend(VideoFocusEvent(gain = true, unsolicited = true, channel = Channel.ID_VID))
+                }
+            }
+        }
     )
 
     private var sendThread: HandlerThread? = null
@@ -84,7 +116,7 @@ class AndroidAutoProtocolRunner(
         closedByCaller.set(false)
         peerStopReason = null
         videoRenderer.setSurface(surface)
-        videoRenderer.start(config.codec, config.resolution.width, config.resolution.height)
+        videoRenderer.start(config.codec, resolvedDisplay.width, resolvedDisplay.height)
 
         val sThread = HandlerThread("OpenDrive-AA-Send").apply { start() }
         sendThread = sThread
@@ -104,14 +136,18 @@ class AndroidAutoProtocolRunner(
 
     fun dispatchTouch(event: MotionEvent, viewWidth: Int, viewHeight: Int): Boolean {
         if (!running.get() || viewWidth <= 0 || viewHeight <= 0) return false
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            cancelTouch()
+            return true
+        }
         val action = TouchEvent.motionEventToAction(event) ?: return false
         val pointerData = (0 until event.pointerCount).map { idx ->
-            val x = ((event.getX(idx) / viewWidth.toFloat()) * config.resolution.width)
+            val x = ((event.getX(idx) / viewWidth.toFloat()) * resolvedDisplay.width)
                 .roundToInt()
-                .coerceIn(0, config.resolution.width)
-            val y = ((event.getY(idx) / viewHeight.toFloat()) * config.resolution.height)
+                .coerceIn(0, resolvedDisplay.width)
+            val y = ((event.getY(idx) / viewHeight.toFloat()) * resolvedDisplay.height)
                 .roundToInt()
-                .coerceIn(0, config.resolution.height)
+                .coerceIn(0, resolvedDisplay.height)
             Triple(event.getPointerId(idx), x, y)
         }
         if (pointerData.isEmpty()) return false
@@ -147,18 +183,28 @@ class AndroidAutoProtocolRunner(
 
     override fun close() {
         closedByCaller.set(true)
+        if (!running.get()) return
+        val byeBye = AapMessage(
+            Channel.ID_CTR,
+            Control.ControlMsgType.MESSAGE_BYEBYE_REQUEST_VALUE,
+            Control.ByeByeRequest.newBuilder()
+                .setReason(Control.ByeByeReason.USER_SELECTION)
+                .build()
+        )
+        val activeCodec = codec
+        val activeHandler = sendHandler
+        if (activeHandler != null && activeCodec != null) {
+            val sentLatch = java.util.concurrent.CountDownLatch(1)
+            if (activeHandler.post {
+                    runCatching { activeCodec.send(byeBye) }
+                    sentLatch.countDown()
+                }
+            ) {
+                runCatching { sentLatch.await(150L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            }
+        }
         if (!running.compareAndSet(true, false)) return
         sendHandler?.removeCallbacksAndMessages(null)
-        // Best-effort ByeBye off the calling thread so main-thread callers never hit NetworkOnMainThreadException.
-        enqueueSend(
-            AapMessage(
-                Channel.ID_CTR,
-                Control.ControlMsgType.MESSAGE_BYEBYE_REQUEST_VALUE,
-                Control.ByeByeRequest.newBuilder()
-                    .setReason(Control.ByeByeReason.USER_SELECTION)
-                    .build()
-            )
-        )
         codec?.retire()
         connection.disconnect()
         audioPipeline.stopAll()
@@ -283,20 +329,26 @@ class AndroidAutoProtocolRunner(
                 val state = when (req.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.RELEASE ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS
-                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT,
-                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT_MAY_DUCK ->
+                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT
+                    Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN_TRANSIENT_MAY_DUCK ->
+                        Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
                     else -> Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN
                 }
-                if (state == Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS) {
-                    audioPipeline.abandonAudioFocus()
-                } else {
-                    audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN)
+                when (state) {
+                    Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS ->
+                        audioPipeline.abandonAudioFocus()
+                    Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT ->
+                        audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                    Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT_GUIDANCE_ONLY ->
+                        audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    else -> audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN)
                 }
                 val notif = Control.AudioFocusNotification.newBuilder()
                     .setFocusState(state)
                     .setUnsolicited(false)
                     .build()
+                AppLog.i("AndroidAutoProtocolRunner: AudioFocusRequest=${req.request} -> $state")
                 enqueueSend(
                     AapMessage(
                         Channel.ID_CTR,
@@ -324,7 +376,7 @@ class AndroidAutoProtocolRunner(
                 peerStopReason = "Android Auto ended session ($reasonName)"
                 val resp = Control.ByeByeResponse.newBuilder().build()
                 enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE, resp))
-                running.set(false)
+                sendHandler?.post { running.set(false) } ?: running.set(false)
             }
         }
     }
@@ -347,7 +399,7 @@ class AndroidAutoProtocolRunner(
                 onStage(
                     AndroidAutoCoreStage.STREAMING,
                     "Android Auto Active",
-                    "${config.resolution.width}x${config.resolution.height}@${config.fps}"
+                    "${resolvedDisplay.width}x${resolvedDisplay.height}@${config.fps}"
                 )
             }
             Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
@@ -368,10 +420,6 @@ class AndroidAutoProtocolRunner(
                 val gain = req.mode != Media.VideoFocusMode.VIDEO_FOCUS_NATIVE
                 AppLog.i("AndroidAutoProtocolRunner: VideoFocusRequest mode=${req.mode} gain=$gain")
                 enqueueSend(VideoFocusEvent(gain = gain, unsolicited = false, channel = Channel.ID_VID))
-                if (!gain) {
-                    peerStopReason = "Android Auto released video focus"
-                    running.set(false)
-                }
             }
         }
     }
@@ -380,38 +428,49 @@ class AndroidAutoProtocolRunner(
         when (msg.type) {
             Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(msg.channel)
             Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
+                AppLog.i("AndroidAutoProtocolRunner: audio SETUP ch=${msg.channel}")
                 val cfg = Media.Config.newBuilder()
                     .setStatus(Media.Config.ConfigStatus.STATUS_READY)
                     .setMaxUnacked(16)
                     .addConfigurationIndices(0)
                     .build()
                 enqueueSend(AapMessage(msg.channel, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
-                audioPipeline.startTrack(msg.channel)
             }
             Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
                 val start = msg.parse(Media.Start.newBuilder()).build()
                 mediaSessionIds[msg.channel] = start.sessionId
+                AppLog.i("AndroidAutoProtocolRunner: audio START ch=${msg.channel} sid=${start.sessionId}")
                 audioPipeline.startTrack(msg.channel)
                 if (msg.channel == Channel.ID_AUD) {
                     audioPipeline.requestAudioFocus(AudioManager.AUDIOFOCUS_GAIN)
                 }
             }
             Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
+                AppLog.i("AndroidAutoProtocolRunner: audio STOP ch=${msg.channel}")
                 mediaSessionIds.remove(msg.channel)
+                loggedAudioChannels.remove(msg.channel)
                 audioPipeline.stopTrack(msg.channel)
+                if (msg.channel == Channel.ID_AUD) {
+                    audioPipeline.abandonAudioFocus()
+                }
             }
-            Media.MsgType.MEDIA_MESSAGE_DATA_VALUE -> {
-                // Skip 8-byte timestamp prefix if present.
-                val pcmOffset = if (msg.size - msg.dataOffset > 8) msg.dataOffset + 8 else msg.dataOffset
-                val pcmLen = msg.size - pcmOffset
-                if (pcmLen > 0) {
-                    audioPipeline.writePcm(msg.channel, msg.data, pcmOffset, pcmLen)
+            Media.MsgType.MEDIA_MESSAGE_DATA_VALUE,
+            Media.MsgType.MEDIA_MESSAGE_CODEC_CONFIG_VALUE -> {
+                val slice = AndroidAutoAudioFraming.extractPcmSlice(msg.type, msg.dataOffset, msg.size)
+                if (slice != null) {
+                    if (loggedAudioChannels.add(msg.channel)) {
+                        AppLog.i(
+                            "AndroidAutoProtocolRunner: receiving audio PCM ch=${msg.channel} type=${msg.type} bytes=${slice.second}"
+                        )
+                    }
+                    audioPipeline.writePcm(msg.channel, msg.data, slice.first, slice.second)
                 }
                 val sid = mediaSessionIds[msg.channel]
                 if (sid != null) {
                     enqueueSend(MediaAck(msg.channel, sid))
                 }
             }
+            else -> AppLog.w("AndroidAutoProtocolRunner: unhandled audio msg ch=${msg.channel} type=${msg.type}")
         }
     }
 
@@ -430,9 +489,7 @@ class AndroidAutoProtocolRunner(
                 val req = msg.parse(Media.MicrophoneRequest.newBuilder()).build()
                 if (req.open && config.microphoneEnabled) {
                     val sid = micSessionCounter.getAndIncrement()
-                    activeMicSessionId = sid
-                    enqueueSend(MicrophoneResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE, sid))
-                    audioPipeline.startMicrophone { tsUs, pcm, len ->
+                    val started = audioPipeline.startMicrophone { tsUs, pcm, len ->
                         val payload = ByteArray(8 + len)
                         for (i in 0 until 8) {
                             payload[i] = ((tsUs ushr ((7 - i) * 8)) and 0xFF).toByte()
@@ -454,6 +511,12 @@ class AndroidAutoProtocolRunner(
                                 frame
                             )
                         )
+                    }
+                    if (started) {
+                        activeMicSessionId = sid
+                        enqueueSend(MicrophoneResponse(Common.MessageStatus.STATUS_SUCCESS_VALUE, sid))
+                    } else {
+                        enqueueSend(MicrophoneResponse(Common.MessageStatus.STATUS_INTERNAL_ERROR_VALUE, 0))
                     }
                 } else {
                     val sid = activeMicSessionId
@@ -525,23 +588,23 @@ class AndroidAutoProtocolRunner(
 
     private fun enqueueSend(message: AapMessage): Boolean {
         val h = sendHandler ?: return false
+        val c = codec ?: return false
         if (!running.get()) return false
         return h.post {
             if (running.get()) {
-                codec?.send(message)
+                val sent = c.send(message)
+                if (!sent && running.get()) {
+                    AppLog.w("AndroidAutoProtocolRunner: send failed; disconnecting dead transport")
+                    peerStopReason = "Transport closed"
+                    running.set(false)
+                    connection.disconnect()
+                }
             }
         }
     }
 
     private fun buildServiceDiscoveryResponse(): Control.ServiceDiscoveryResponse {
-        val resEnum = when (config.resolution) {
-            AndroidAutoResolution.RES_800x480 ->
-                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
-            AndroidAutoResolution.RES_1280x720 ->
-                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
-            AndroidAutoResolution.RES_1920x1080 ->
-                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1920x1080
-        }
+        val resEnum = resolvedDisplay.codecResolution
         val fpsEnum = if (config.fps <= 30) {
             Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._30
         } else {
@@ -599,8 +662,8 @@ class AndroidAutoProtocolRunner(
                 Control.Service.InputSourceService.newBuilder()
                     .setTouchscreen(
                         Control.Service.InputSourceService.TouchConfig.newBuilder()
-                            .setWidth(config.resolution.width)
-                            .setHeight(config.resolution.height)
+                            .setWidth(resolvedDisplay.width)
+                            .setHeight(resolvedDisplay.height)
                             .build()
                     )
                     .addAllKeycodesSupported(

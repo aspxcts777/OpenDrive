@@ -1,6 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <files-path
+        name="mfi_internal"
+        path="mfi/" />
+    <external-files-path
+        name="mfi_external"
+        path="mfi/" />
+    <files-path
         name="carplay_internal"
         path="carplay/" />
     <external-files-path

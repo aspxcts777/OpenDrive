@@ -15,19 +15,25 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -45,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.opendrive.R
+import com.opendrive.androidauto.AndroidAutoDisplayResolver
 import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
@@ -63,6 +70,8 @@ fun SettingsScreen(
     detectedScreenWidth: Int,
     detectedScreenHeight: Int,
     oemIconBitmap: Bitmap?,
+    errorMessage: String? = null,
+    statusBanner: String? = null,
     onSave: (OpenDriveSettings) -> Unit,
     onSaveAndReconnect: (OpenDriveSettings) -> Unit,
     onDisconnect: () -> Unit,
@@ -74,30 +83,46 @@ fun SettingsScreen(
     onPickAaCert: () -> Unit,
     onPickAaKey: () -> Unit,
     onScanAaFolder: () -> Unit,
+    onConcertHallChanged: (enabled: Boolean, intensity: Float) -> Unit = { _, _ -> },
     onBack: () -> Unit
 ) {
     var draft by remember { mutableStateOf(settings) }
+    var carPlayWidthText by remember { mutableStateOf(settings.carPlayWidth.toString()) }
+    var carPlayHeightText by remember { mutableStateOf(settings.carPlayHeight.toString()) }
+    var aaPortText by remember { mutableStateOf(settings.aaServerPort.toString()) }
+
     LaunchedEffect(
         settings.oemIconPath,
         settings.carPlayLocalCertUri,
         settings.carPlayLocalKeyUri,
         settings.aaClientCertUri,
-        settings.aaClientKeyUri
+        settings.aaClientKeyUri,
+        settings.concertHallEnabled,
+        settings.concertHallIntensity
     ) {
         draft = draft.copy(
             oemIconPath = settings.oemIconPath,
             carPlayLocalCertUri = settings.carPlayLocalCertUri,
             carPlayLocalKeyUri = settings.carPlayLocalKeyUri,
             aaClientCertUri = settings.aaClientCertUri,
-            aaClientKeyUri = settings.aaClientKeyUri
+            aaClientKeyUri = settings.aaClientKeyUri,
+            concertHallEnabled = settings.concertHallEnabled,
+            concertHallIntensity = settings.concertHallIntensity
         )
     }
+
+    fun resolvedDraft(): OpenDriveSettings = draft.copy(
+        carPlayWidth = carPlayWidthText.toIntOrNull()?.coerceIn(320, 4096) ?: draft.carPlayWidth,
+        carPlayHeight = carPlayHeightText.toIntOrNull()?.coerceIn(240, 4096) ?: draft.carPlayHeight,
+        aaServerPort = aaPortText.toIntOrNull()?.coerceIn(1, 65535) ?: draft.aaServerPort
+    )
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(Color(0xFF0A0D14))
             .windowInsetsPadding(WindowInsets.displayCutout)
+            .imePadding()
             .padding(24.dp)
     ) {
         Row(
@@ -129,19 +154,36 @@ fun SettingsScreen(
                 }
                 OutlinedButton(
                     onClick = {
-                        onSave(draft)
+                        onSave(resolvedDraft())
                         onBack()
                     }
                 ) {
                     Text("Save", color = Color.White)
                 }
-                Button(
-                    onClick = { onSaveAndReconnect(draft) },
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
-                ) {
-                    Text("Save & Reconnect", color = Color.White)
+                if (sessionActive) {
+                    Button(
+                        onClick = { onSaveAndReconnect(resolvedDraft()) },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
+                    ) {
+                        Text("Save & Reconnect", color = Color.White)
+                    }
                 }
             }
+        }
+
+        if (!errorMessage.isNullOrBlank() || !statusBanner.isNullOrBlank()) {
+            Spacer(modifier = Modifier.height(10.dp))
+            val isErr = !errorMessage.isNullOrBlank()
+            Text(
+                text = if (isErr) errorMessage!! else statusBanner!!,
+                color = if (isErr) Color(0xFFFCA5A5) else Color(0xFF86EFAC),
+                fontSize = 13.sp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (isErr) Color(0xFF3F1D24) else Color(0xFF132E22))
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            )
         }
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -158,6 +200,55 @@ fun SettingsScreen(
                     label = "Auto-connect on USB attach",
                     checked = draft.autoConnectUsb,
                     onCheckedChange = { draft = draft.copy(autoConnectUsb = it) }
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val pct = (draft.concertHallIntensity * 100).roundToInt()
+                    Button(
+                        onClick = {
+                            val nextEnabled = !draft.concertHallEnabled
+                            draft = draft.copy(concertHallEnabled = nextEnabled)
+                            onConcertHallChanged(nextEnabled, draft.concertHallIntensity)
+                        },
+                        shape = RoundedCornerShape(12.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (draft.concertHallEnabled) Color(0xFF8B5CF6) else Color(0xFF1E293B),
+                            contentColor = Color.White
+                        )
+                    ) {
+                        Text(
+                            text = if (draft.concertHallEnabled) {
+                                "Concert Hall Effect: On ($pct%)"
+                            } else {
+                                "Concert Hall Effect: Off"
+                            },
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Switch(
+                        checked = draft.concertHallEnabled,
+                        onCheckedChange = { nextEnabled ->
+                            draft = draft.copy(concertHallEnabled = nextEnabled)
+                            onConcertHallChanged(nextEnabled, draft.concertHallIntensity)
+                        }
+                    )
+                }
+                Slider(
+                    value = draft.concertHallIntensity,
+                    onValueChange = { value ->
+                        draft = draft.copy(concertHallIntensity = value)
+                        onConcertHallChanged(draft.concertHallEnabled, value)
+                    },
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = Color(0xFFA78BFA),
+                        activeTrackColor = Color(0xFF8B5CF6),
+                        inactiveTrackColor = Color(0xFF1E293B)
+                    )
                 )
                 if (rustTelemetry.isNotBlank()) {
                     Text(
@@ -294,22 +385,28 @@ fun SettingsScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         Box(modifier = Modifier.weight(1f)) {
                             DarkTextField(
-                                value = draft.carPlayWidth.toString(),
+                                value = carPlayWidthText,
                                 label = "Custom Width (px)",
+                                keyboardType = KeyboardType.Number,
                                 onValueChange = { raw ->
-                                    raw.toIntOrNull()?.let { w ->
-                                        draft = draft.copy(carPlayWidth = w.coerceIn(320, 4096))
+                                    val digits = raw.filter(Char::isDigit).take(4)
+                                    carPlayWidthText = digits
+                                    digits.toIntOrNull()?.takeIf { it in 320..4096 }?.let { w ->
+                                        draft = draft.copy(carPlayWidth = w)
                                     }
                                 }
                             )
                         }
                         Box(modifier = Modifier.weight(1f)) {
                             DarkTextField(
-                                value = draft.carPlayHeight.toString(),
+                                value = carPlayHeightText,
                                 label = "Custom Height (px)",
+                                keyboardType = KeyboardType.Number,
                                 onValueChange = { raw ->
-                                    raw.toIntOrNull()?.let { h ->
-                                        draft = draft.copy(carPlayHeight = h.coerceIn(240, 4096))
+                                    val digits = raw.filter(Char::isDigit).take(4)
+                                    carPlayHeightText = digits
+                                    digits.toIntOrNull()?.takeIf { it in 240..4096 }?.let { h ->
+                                        draft = draft.copy(carPlayHeight = h)
                                     }
                                 }
                             )
@@ -404,11 +501,29 @@ fun SettingsScreen(
                     }
                 }
 
-                DarkTextField(
-                    value = draft.aaServerIp,
-                    label = "Headunit Server IP (for HEADUNIT_SERVER_TCP)",
-                    onValueChange = { draft = draft.copy(aaServerIp = it) }
-                )
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(modifier = Modifier.weight(0.7f)) {
+                        DarkTextField(
+                            value = draft.aaServerIp,
+                            label = "Headunit Server IP (for HEADUNIT_SERVER_TCP)",
+                            onValueChange = { draft = draft.copy(aaServerIp = it) }
+                        )
+                    }
+                    Box(modifier = Modifier.weight(0.3f)) {
+                        DarkTextField(
+                            value = aaPortText,
+                            label = "Port",
+                            keyboardType = KeyboardType.Number,
+                            onValueChange = { raw ->
+                                val digits = raw.filter(Char::isDigit).take(5)
+                                aaPortText = digits
+                                digits.toIntOrNull()?.takeIf { it in 1..65535 }?.let { p ->
+                                    draft = draft.copy(aaServerPort = p)
+                                }
+                            }
+                        )
+                    }
+                }
                 DarkTextField(
                     value = draft.aaTargetBluetoothMac,
                     label = "Phone Bluetooth MAC (optional Native AA wake target)",
@@ -418,8 +533,18 @@ fun SettingsScreen(
                 Text("Projection Resolution", color = Color(0xFFCBD5E1), fontSize = 13.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AndroidAutoResolution.entries.forEach { res ->
+                        val chipLabel = if (res == AndroidAutoResolution.AUTO) {
+                            val resolved = AndroidAutoDisplayResolver.resolve(
+                                AndroidAutoResolution.AUTO,
+                                detectedScreenWidth,
+                                detectedScreenHeight
+                            )
+                            "Auto (${resolved.width}x${resolved.height})"
+                        } else {
+                            res.label
+                        }
                         ChoiceChip(
-                            label = "${res.width}x${res.height}",
+                            label = chipLabel,
                             selected = draft.aaResolution == res,
                             accent = Color(0xFF30D158),
                             onClick = { draft = draft.copy(aaResolution = res) }
@@ -573,6 +698,7 @@ private fun ChoiceChip(
 private fun DarkTextField(
     value: String,
     label: String,
+    keyboardType: KeyboardType = KeyboardType.Text,
     onValueChange: (String) -> Unit
 ) {
     OutlinedTextField(
@@ -580,6 +706,7 @@ private fun DarkTextField(
         onValueChange = onValueChange,
         label = { Text(label) },
         singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
         modifier = Modifier.fillMaxWidth(),
         colors = OutlinedTextFieldDefaults.colors(
             focusedTextColor = Color.White,

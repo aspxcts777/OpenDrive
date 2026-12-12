@@ -14,20 +14,75 @@ import com.andrerinas.openheadunit.aap.protocol.Channel
 import com.andrerinas.openheadunit.aap.protocol.MicCaptureFormat
 import com.andrerinas.openheadunit.utils.AppLog
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Handles Android Auto multi-channel PCM audio playback (Media 48kHz stereo, Speech/Guidance
- * 16kHz mono, System 16kHz mono), Android AudioFocus negotiation, and 16kHz mono microphone
- * capture uplink.
+ * 16kHz mono, System 16kHz mono), Android AudioFocus negotiation, and 16kHz/48kHz mono microphone
+ * capture uplink. AudioTrack writes execute on dedicated per-channel worker threads so audio sink
+ * backpressure never stalls AAP video or control loops.
  */
 class AndroidAutoAudioPipeline(
     context: Context,
-    private val focusEnabled: Boolean = true
+    private val focusEnabled: Boolean = true,
+    private val bypassSameDeviceLoopbackMix: Boolean = false,
+    private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null
 ) {
+    private class ChannelSink(
+        val channel: Int,
+        val track: AudioTrack,
+        val sampleRate: Int,
+        val channelCount: Int,
+        val pcmFilter: ((ByteArray, Int, Int, Int, Int) -> Unit)?
+    ) {
+        val queue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED_CHUNKS)
+        val active = AtomicBoolean(true)
+        val worker = Thread({
+            while (active.get()) {
+                val pcm = try {
+                    queue.take()
+                } catch (_: InterruptedException) {
+                    break
+                }
+                if (!active.get()) break
+                runCatching {
+                    pcmFilter?.invoke(pcm, 0, pcm.size, sampleRate, channelCount)
+                    track.write(pcm, 0, pcm.size)
+                }.onFailure { err ->
+                    if (active.get()) {
+                        AppLog.w("AndroidAutoAudioPipeline: write error ch=$channel: ${err.message}")
+                    }
+                }
+            }
+        }, "OpenDrive-AA-Audio-$channel").apply {
+            isDaemon = true
+            start()
+        }
+
+        fun enqueue(data: ByteArray, offset: Int, length: Int) {
+            if (!active.get() || length <= 0) return
+            val copy = data.copyOfRange(offset, offset + length)
+            while (!queue.offer(copy) && active.get()) {
+                queue.poll()
+            }
+        }
+
+        fun close() {
+            if (!active.compareAndSet(true, false)) return
+            queue.clear()
+            runCatching { track.pause() }
+            runCatching { track.flush() }
+            worker.interrupt()
+            runCatching { worker.join(250L) }
+            runCatching { track.release() }
+        }
+    }
+
     private val appContext = context.applicationContext
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private val tracks = ConcurrentHashMap<Int, AudioTrack>()
+    private val sinks = ConcurrentHashMap<Int, ChannelSink>()
+    private val focusLock = Any()
     private var focusRequest: AudioFocusRequest? = null
 
     private val micRunning = AtomicBoolean(false)
@@ -36,30 +91,53 @@ class AndroidAutoAudioPipeline(
 
     fun requestAudioFocus(gainType: Int = AudioManager.AUDIOFOCUS_GAIN) {
         if (!focusEnabled) return
-        abandonAudioFocus()
-        val req = AudioFocusRequest.Builder(gainType)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setAcceptsDelayedFocusGain(true)
-            .setOnAudioFocusChangeListener { }
-            .build()
-        focusRequest = req
-        audioManager.requestAudioFocus(req)
+        synchronized(focusLock) {
+            abandonAudioFocusLocked()
+            val usage = if (gainType == AudioManager.AUDIOFOCUS_GAIN) {
+                AudioAttributes.USAGE_MEDIA
+            } else {
+                AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
+            }
+            val contentType = if (gainType == AudioManager.AUDIOFOCUS_GAIN) {
+                AudioAttributes.CONTENT_TYPE_MUSIC
+            } else {
+                AudioAttributes.CONTENT_TYPE_SPEECH
+            }
+            val req = AudioFocusRequest.Builder(gainType)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(contentType)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(true)
+                .setOnAudioFocusChangeListener { change ->
+                    AppLog.i("AndroidAutoAudioPipeline: audio focus change=$change")
+                }
+                .build()
+            val res = runCatching { audioManager.requestAudioFocus(req) }.getOrDefault(AudioManager.AUDIOFOCUS_REQUEST_FAILED)
+            if (res != AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+                focusRequest = req
+            }
+        }
     }
 
     fun abandonAudioFocus() {
+        synchronized(focusLock) {
+            abandonAudioFocusLocked()
+        }
+    }
+
+    private fun abandonAudioFocusLocked() {
         val req = focusRequest ?: return
         focusRequest = null
         runCatching { audioManager.abandonAudioFocusRequest(req) }
     }
 
+    @Synchronized
     fun startTrack(channel: Int) {
-        if (tracks.containsKey(channel)) return
-        val (sampleRate, channelMask, usage, contentType) = when (channel) {
+        if (sinks.containsKey(channel)) return
+        val (sampleRate, channelMask, defaultUsage, defaultContentType) = when (channel) {
             Channel.ID_AUD -> Quad(
                 48000,
                 AudioFormat.CHANNEL_OUT_STEREO,
@@ -79,6 +157,12 @@ class AndroidAutoAudioPipeline(
                 AudioAttributes.CONTENT_TYPE_SONIFICATION
             )
         }
+        // When AA Headunit Server runs on the same device (127.0.0.1), gearhead registers an
+        // AudioPolicy capturing USAGE_MEDIA / USAGE_ASSISTANCE_NAVIGATION_GUIDANCE / USAGE_ASSISTANT
+        // back into REMOTE_SUBMIX. USAGE_UNKNOWN stays on STRATEGY_MEDIA (STREAM_MUSIC) without
+        // matching gearhead's AudioMix, letting audio play out of Speaker / Bluetooth.
+        val usage = if (bypassSameDeviceLoopbackMix) AudioAttributes.USAGE_UNKNOWN else defaultUsage
+        val contentType = if (bypassSameDeviceLoopbackMix) AudioAttributes.CONTENT_TYPE_UNKNOWN else defaultContentType
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, channelMask, AudioFormat.ENCODING_PCM_16BIT)
             .coerceAtLeast(8192)
         val channelCount = if (channelMask == AudioFormat.CHANNEL_OUT_STEREO) 2 else 1
@@ -106,7 +190,12 @@ class AndroidAutoAudioPipeline(
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
             track.play()
-            tracks[channel] = track
+            val filter = if (channel == Channel.ID_AUD) mediaPcmFilterFactory?.invoke() else null
+            sinks[channel] = ChannelSink(channel, track, sampleRate, channelCount, filter)
+            AppLog.i(
+                "AndroidAutoAudioPipeline: AudioTrack started ch=$channel rate=$sampleRate chCount=$channelCount " +
+                    "usage=$usage loopbackBypass=$bypassSameDeviceLoopbackMix buf=$targetBuf"
+            )
         }.onFailure { err ->
             AppLog.e("AndroidAutoAudioPipeline: failed to start track on ch=$channel", err)
         }
@@ -114,57 +203,61 @@ class AndroidAutoAudioPipeline(
 
     fun writePcm(channel: Int, data: ByteArray, offset: Int, length: Int) {
         if (length <= 0) return
-        val track = tracks[channel] ?: run {
+        val sink = sinks[channel] ?: run {
             startTrack(channel)
-            tracks[channel]
+            sinks[channel]
         } ?: return
-        runCatching {
-            track.write(data, offset, length)
-        }.onFailure { err ->
-            AppLog.w("AndroidAutoAudioPipeline: write error ch=$channel: ${err.message}")
-        }
+        sink.enqueue(data, offset, length)
     }
 
     fun stopTrack(channel: Int) {
-        val track = tracks.remove(channel) ?: return
-        runCatching {
-            track.pause()
-            track.flush()
-            track.release()
-        }
+        sinks.remove(channel)?.close()
     }
 
     @SuppressLint("MissingPermission")
     fun startMicrophone(onChunk: (timestampUs: Long, pcm: ByteArray, length: Int) -> Unit): Boolean {
         stopMicrophone()
-        val minBuf = AudioRecord.getMinBufferSize(
-            MicCaptureFormat.SAMPLE_RATE_HZ,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) return false
-        val bufferSize = maxOf(minBuf, MicCaptureFormat.CHUNK_BYTES * 4)
-        val record = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                MicCaptureFormat.SAMPLE_RATE_HZ,
+        val rates = listOf(MicCaptureFormat.SAMPLE_RATE_HZ, MicCaptureFormat.FALLBACK_SAMPLE_RATE_HZ)
+        var chosenRecord: AudioRecord? = null
+        for (rate in rates) {
+            val minBuf = AudioRecord.getMinBufferSize(
+                rate,
                 AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                bufferSize
+                AudioFormat.ENCODING_PCM_16BIT
             )
-        } catch (e: Throwable) {
-            AppLog.e("AndroidAutoAudioPipeline: failed to create AudioRecord", e)
-            return false
+            if (minBuf <= 0) continue
+            val chunkBytes = if (rate == MicCaptureFormat.SAMPLE_RATE_HZ) {
+                MicCaptureFormat.CHUNK_BYTES
+            } else {
+                (rate / 100) * 2 * 2
+            }
+            val bufferSize = maxOf(minBuf, chunkBytes * 4)
+            val record = try {
+                AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    rate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferSize
+                )
+            } catch (e: Throwable) {
+                AppLog.e("AndroidAutoAudioPipeline: failed to create AudioRecord rate=$rate", e)
+                null
+            }
+            if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
+                val started = runCatching { record.startRecording() }.isSuccess
+                if (started) {
+                    chosenRecord = record
+                    break
+                }
+            }
+            runCatching { record?.release() }
         }
-        if (record.state != AudioRecord.STATE_INITIALIZED) {
-            record.release()
-            return false
-        }
+        val record = chosenRecord ?: return false
         audioRecord = record
         micRunning.set(true)
         micThread = Thread({
             val chunk = ByteArray(MicCaptureFormat.CHUNK_BYTES)
-            runCatching { record.startRecording() }
             while (micRunning.get()) {
                 val read = record.read(chunk, 0, chunk.size)
                 if (read > 0) {
@@ -185,15 +278,20 @@ class AndroidAutoAudioPipeline(
 
     fun stopMicrophone() {
         micRunning.set(false)
-        runCatching { audioRecord?.stop() }
-        audioRecord = null
-        micThread?.join(250)
+        val rec = audioRecord
+        runCatching { rec?.stop() }
+        micThread?.let { thread ->
+            if (Thread.currentThread() !== thread) {
+                runCatching { thread.join(350L) }
+            }
+        }
         micThread = null
+        audioRecord = null
     }
 
     fun stopAll() {
         stopMicrophone()
-        tracks.keys.toList().forEach(::stopTrack)
+        sinks.keys.toList().forEach(::stopTrack)
         abandonAudioFocus()
     }
 
@@ -203,4 +301,8 @@ class AndroidAutoAudioPipeline(
         val usage: Int,
         val contentType: Int
     )
+
+    private companion object {
+        const val MAX_QUEUED_CHUNKS = 32
+    }
 }

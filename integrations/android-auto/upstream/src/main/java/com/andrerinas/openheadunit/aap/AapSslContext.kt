@@ -292,7 +292,10 @@ class AapSslContext internal constructor(
                 plaintextHolder.limit = produced
                 plaintextHolder
             } catch (e: Exception) {
-                if (length >= 16 && (0 until 16).all { buffer[start + it] == 0xFF.toByte() }) {
+                val isAapCloseSentinel = length >= 16 && (0 until 16).all { buffer[start + it] == 0xFF.toByte() }
+                val isTlsCloseNotify = sslEngine.isInboundDone ||
+                    (e.message?.contains("returned CLOSED") == true)
+                if (isAapCloseSentinel || isTlsCloseNotify) {
                     isUserDisconnect = true
                     onPeerClose?.invoke()
                 }

@@ -32,12 +32,19 @@ class SocketProjectionConnection(
         context
     ) {
         this.transport = socket
-        if (socket.isConnected) {
+        if (socket.isConnected && !socket.isClosed) {
             runCatching {
+                socket.soTimeout = 10_000
                 applyLowLatencySocketOptions()
                 input = DataInputStream(socket.getInputStream())
                 output = socket.getOutputStream()
-            }.onFailure { AppLog.e("Failed to initialize accepted socket streams", it) }
+            }.onFailure {
+                AppLog.e("Failed to initialize accepted socket streams", it)
+                transportBroken = true
+                disconnect()
+            }
+        } else {
+            transportBroken = true
         }
     }
 
@@ -94,6 +101,8 @@ class SocketProjectionConnection(
             -1
         } catch (e: IOException) {
             AppLog.e("Socket write error", e)
+            transportBroken = true
+            disconnect()
             -1
         }
     }
@@ -120,6 +129,8 @@ class SocketProjectionConnection(
             disconnect()
             -1
         } catch (_: IOException) {
+            transportBroken = true
+            disconnect()
             -1
         }
     }

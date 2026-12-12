@@ -17,6 +17,7 @@ class OpenDriveSettingsTest {
         val defaults = OpenDriveSettings()
         assertFalse(defaults.hasCarPlayAuthConfigured())
         assertEquals(CarPlayResolutionPreset.NATIVE, defaults.carPlayResolutionPreset)
+        assertEquals(AndroidAutoResolution.AUTO, defaults.aaResolution)
         assertEquals(10, defaults.carPlayScaleTenths)
 
         val configured = defaults.copy(

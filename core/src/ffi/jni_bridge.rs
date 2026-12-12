@@ -12,13 +12,24 @@ fn read_optional_string(env: &mut JNIEnv, value: JString) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    env.get_string(&value).ok().map(|s| s.into())
+    match env.get_string(&value) {
+        Ok(s) => Some(s.into()),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            None
+        }
+    }
 }
 
 fn new_jstring(env: &JNIEnv, value: &str) -> jstring {
     match env.new_string(value) {
         Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
+        Err(_) => env
+            .new_string("")
+            .map(|s| s.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
     }
 }
 

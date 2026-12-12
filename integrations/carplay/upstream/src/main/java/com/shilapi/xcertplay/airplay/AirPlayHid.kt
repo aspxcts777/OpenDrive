@@ -42,10 +42,15 @@ object AirPlayHid {
 
     fun touchReport(contacts: List<AirPlayContact>): ByteArray {
         val report = ByteArray(BYTES_PER_FINGER * TOUCH_CONTACTS)
+        val hasExplicitSlots = contacts.any { it.id in 0 until TOUCH_CONTACTS }
         for (slot in 0 until TOUCH_CONTACTS) {
             val offset = slot * BYTES_PER_FINGER
             report[offset] = slot.toByte()
-            val contact = contacts.getOrNull(slot) ?: continue
+            val contact = if (hasExplicitSlots) {
+                contacts.firstOrNull { it.id == slot }
+            } else {
+                contacts.getOrNull(slot)
+            } ?: continue
             report[offset + 1] = if (contact.down) 0x01 else 0x00
             writeU16Le(report, offset + 2, Math.round(contact.x.coerceAtLeast(0.0)).toInt())
             writeU16Le(report, offset + 4, Math.round(contact.y.coerceAtLeast(0.0)).toInt())

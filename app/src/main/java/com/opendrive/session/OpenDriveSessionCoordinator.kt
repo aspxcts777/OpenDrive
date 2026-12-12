@@ -6,15 +6,19 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.usb.UsbDevice
 import android.net.Uri
+import android.net.VpnService
 import android.view.MotionEvent
 import android.view.Surface
 import androidx.core.content.FileProvider
 import com.opendrive.androidauto.AndroidAutoAdapterState
 import com.opendrive.androidauto.AndroidAutoCoreStage
+import com.opendrive.androidauto.AndroidAutoKeyStore
 import com.opendrive.androidauto.AndroidAutoSessionAdapter
 import com.opendrive.androidauto.AndroidAutoTransportMode
+import com.opendrive.audio.ConcertHallDspController
 import com.opendrive.carplay.CarPlayAdapterState
 import com.opendrive.carplay.CarPlayCoreStage
+import com.opendrive.carplay.CarPlayMfiMode
 import com.opendrive.carplay.CarPlaySessionAdapter
 import com.opendrive.carplay.CarPlayTransportMode
 import com.opendrive.nativebridge.NativeEngine
@@ -32,6 +36,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -57,6 +62,7 @@ data class OpenDriveUiState(
     val carPlayFolderPath: String = "",
     val detectedScreenWidth: Int = 1920,
     val detectedScreenHeight: Int = 1080,
+    val pendingCarPlayVpnRequest: Int = 0,
     val oemIconBitmap: Bitmap? = null,
     val settings: OpenDriveSettings = OpenDriveSettings()
 )
@@ -77,29 +83,49 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     private val _uiState = MutableStateFlow(OpenDriveUiState())
     val uiState: StateFlow<OpenDriveUiState> = _uiState.asStateFlow()
 
-    private var activeCarPlayTransport: CarPlayTransportMode? = null
-    private var activeAaTransport: AndroidAutoTransportMode? = null
+    private val nativeEngineLock = Any()
+    @Volatile private var activeCarPlayTransport: CarPlayTransportMode? = null
+    @Volatile private var activeAaTransport: AndroidAutoTransportMode? = null
+    @Volatile private var activeWiredUsbDevice: UsbDevice? = null
+    @Volatile private var activeSessionUsbDeviceId: Int? = null
 
-    private val carPlayAdapter = CarPlaySessionAdapter(appContext) { stage, detail, error ->
-        if (NativeEngine.isLoaded) {
-            NativeEngine.updateCarPlayStage(stage, detail)
-            if (stage == CarPlayCoreStage.STREAMING) {
-                NativeEngine.onConnectionSucceeded()
-            } else if (stage == CarPlayCoreStage.FAILED && error != null) {
-                NativeEngine.onConnectionFailed(error)
+    private val carPlayAdapter = CarPlaySessionAdapter(
+        context = appContext,
+        onOemHomeRequested = ::launchHeadunitHomeScreen,
+        mediaPcmFilterFactory = ConcertHallDspController::createMediaPcmFilter
+    ) { stage, detail, error ->
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                NativeEngine.updateCarPlayStage(stage, detail)
+                if (stage == CarPlayCoreStage.STREAMING) {
+                    NativeEngine.onConnectionSucceeded()
+                } else if (stage == CarPlayCoreStage.FAILED && error != null) {
+                    NativeEngine.onConnectionFailed(error)
+                }
             }
+        }
+        if (stage == CarPlayCoreStage.FAILED && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
+            OpenDriveService.stop(appContext)
         }
         refreshTelemetry()
     }
 
-    private val androidAutoAdapter = AndroidAutoSessionAdapter(appContext) { stage, detail, error ->
-        if (NativeEngine.isLoaded) {
-            NativeEngine.updateAndroidAutoStage(stage, detail)
-            if (stage == AndroidAutoCoreStage.STREAMING) {
-                NativeEngine.onConnectionSucceeded()
-            } else if (stage == AndroidAutoCoreStage.FAILED && error != null) {
-                NativeEngine.onConnectionFailed(error)
+    private val androidAutoAdapter = AndroidAutoSessionAdapter(
+        context = appContext,
+        mediaPcmFilterFactory = ConcertHallDspController::createMediaPcmFilter
+    ) { stage, detail, error ->
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                NativeEngine.updateAndroidAutoStage(stage, detail)
+                if (stage == AndroidAutoCoreStage.STREAMING) {
+                    NativeEngine.onConnectionSucceeded()
+                } else if (stage == AndroidAutoCoreStage.FAILED && error != null) {
+                    NativeEngine.onConnectionFailed(error)
+                }
             }
+        }
+        if (stage == AndroidAutoCoreStage.FAILED && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
+            OpenDriveService.stop(appContext)
         }
         refreshTelemetry()
     }
@@ -112,51 +138,94 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             "0.1.0"
         }
         val loadedSettings = autoImportCredentials(settingsStore.load())
+        ConcertHallDspController.configure(
+            enabled = loadedSettings.concertHallEnabled,
+            intensity = loadedSettings.concertHallIntensity
+        )
         val (screenW, screenH) = carPlayAdapter.detectNativeDisplaySize()
         val loadedOemIcon = loadOemBitmap(loadedSettings.oemIconPath)
-        _uiState.value = _uiState.value.copy(
-            rustEngineReady = engineReady,
-            rustEngineVersion = version,
-            detectedScreenWidth = screenW,
-            detectedScreenHeight = screenH,
-            oemIconBitmap = loadedOemIcon,
-            settings = loadedSettings
-        )
+        _uiState.update {
+            it.copy(
+                rustEngineReady = engineReady,
+                rustEngineVersion = version,
+                detectedScreenWidth = screenW,
+                detectedScreenHeight = screenH,
+                oemIconBitmap = loadedOemIcon,
+                settings = loadedSettings
+            )
+        }
         refreshHardwareInventory()
         refreshTelemetry()
 
         scope.launch {
             carPlayAdapter.state.collect { cp ->
-                val cur = _uiState.value
-                val active = cur.activeMode == ProjectionMode.CARPLAY
-                _uiState.value = cur.copy(
-                    carPlayState = cp,
-                    connectionStatus = if (active) cp.statusText else cur.connectionStatus,
-                    detailText = if (active) cp.detail.ifBlank { cp.hotspotSsid.orEmpty() } else cur.detailText,
-                    isStreaming = if (active) cp.streaming else cur.isStreaming,
-                    errorMessage = if (active) cp.errorMessage else cur.errorMessage
-                )
+                if (cp.streaming && activeCarPlayTransport == CarPlayTransportMode.WIRED && activeSessionUsbDeviceId == null) {
+                    activeSessionUsbDeviceId = usbManager.listDevices()
+                        .firstOrNull { it.role == DetectedUsbRole.APPLE_IPHONE }
+                        ?.device?.deviceId
+                } else if (!cp.running && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
+                    activeSessionUsbDeviceId = null
+                }
+                _uiState.update { cur ->
+                    val active = cur.activeMode == ProjectionMode.CARPLAY
+                    cur.copy(
+                        carPlayState = cp,
+                        connectionStatus = if (active) cp.statusText else cur.connectionStatus,
+                        detailText = if (active) cp.detail.ifBlank { cp.hotspotSsid.orEmpty() } else cur.detailText,
+                        isStreaming = if (active) cp.streaming else cur.isStreaming,
+                        errorMessage = if (active) cp.errorMessage else cur.errorMessage
+                    )
+                }
             }
         }
 
         scope.launch {
             androidAutoAdapter.state.collect { aa ->
-                val cur = _uiState.value
-                val active = cur.activeMode == ProjectionMode.ANDROID_AUTO
-                _uiState.value = cur.copy(
-                    androidAutoState = aa,
-                    connectionStatus = if (active) aa.statusText else cur.connectionStatus,
-                    detailText = if (active) aa.detail.ifBlank { aa.hotspotSsid.orEmpty() } else cur.detailText,
-                    isStreaming = if (active) aa.streaming else cur.isStreaming,
-                    errorMessage = if (active) aa.errorMessage else cur.errorMessage
-                )
+                if (aa.streaming && activeAaTransport == AndroidAutoTransportMode.WIRED_USB && activeSessionUsbDeviceId == null) {
+                    activeSessionUsbDeviceId = usbManager.listDevices()
+                        .firstOrNull { it.role == DetectedUsbRole.ANDROID_PHONE }
+                        ?.device?.deviceId
+                } else if (!aa.running && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
+                    activeSessionUsbDeviceId = null
+                }
+                _uiState.update { cur ->
+                    val active = cur.activeMode == ProjectionMode.ANDROID_AUTO
+                    cur.copy(
+                        androidAutoState = aa,
+                        connectionStatus = if (active) aa.statusText else cur.connectionStatus,
+                        detailText = if (active) aa.detail.ifBlank { aa.hotspotSsid.orEmpty() } else cur.detailText,
+                        isStreaming = if (active) aa.streaming else cur.isStreaming,
+                        errorMessage = if (active) aa.errorMessage else cur.errorMessage
+                    )
+                }
             }
         }
     }
 
     fun updateSettings(updated: OpenDriveSettings) {
+        val sanitized = updated.copy(concertHallIntensity = updated.concertHallIntensity.coerceIn(0f, 1f))
+        ConcertHallDspController.configure(sanitized.concertHallEnabled, sanitized.concertHallIntensity)
+        settingsStore.save(sanitized)
+        _uiState.update { it.copy(settings = sanitized) }
+    }
+
+    fun updateConcertHall(enabled: Boolean, intensity: Float) {
+        val clamped = intensity.coerceIn(0f, 1f)
+        ConcertHallDspController.configure(enabled, clamped)
+        val updated = _uiState.value.settings.copy(
+            concertHallEnabled = enabled,
+            concertHallIntensity = clamped
+        )
         settingsStore.save(updated)
-        _uiState.value = _uiState.value.copy(settings = updated)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun launchHeadunitHomeScreen() {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+        }
+        runCatching { appContext.startActivity(homeIntent) }
     }
 
     /**
@@ -171,9 +240,15 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             ProjectionMode.CARPLAY -> startCarPlay(
                 updated.resolveReconnectCarPlayTransport(previous, activeCarPlayTransport)
             )
-            ProjectionMode.ANDROID_AUTO -> startAndroidAuto(
-                updated.resolveReconnectAndroidAutoTransport(previous, activeAaTransport)
-            )
+            ProjectionMode.ANDROID_AUTO -> {
+                val targetTransport = updated.resolveReconnectAndroidAutoTransport(previous, activeAaTransport)
+                val usbDev = if (targetTransport == AndroidAutoTransportMode.WIRED_USB) {
+                    activeWiredUsbDevice
+                } else {
+                    null
+                }
+                startAndroidAuto(targetTransport, usbDev)
+            }
             null -> Unit
         }
     }
@@ -181,9 +256,23 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     fun scanCarPlayCredentials(): String {
         val current = _uiState.value.settings
         val updated = autoImportCarPlayCredentials(current, forceRescan = true)
-        if (updated != current || (updated.carPlayLocalCertUri.isNotBlank() && updated.carPlayLocalKeyUri.isNotBlank())) {
-            updateSettings(updated)
-            return "Loaded .p7b/.pk8 credentials"
+        if (updated.carPlayLocalCertUri.isNotBlank() && updated.carPlayLocalKeyUri.isNotBlank()) {
+            val validation = carPlayAdapter.validateLocalCredentials(
+                updated.carPlayLocalCertUri,
+                updated.carPlayLocalKeyUri
+            )
+            return validation.fold(
+                onSuccess = { major ->
+                    updateSettings(updated)
+                    _uiState.update { it.copy(errorMessage = null) }
+                    "Loaded .p7b/.pk8 credentials (MFi AuthV$major)"
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Invalid CarPlay credentials"
+                    _uiState.update { it.copy(errorMessage = msg) }
+                    msg
+                }
+            )
         }
         return "Place .p7b & .pk8 in assets/mfi or ${preferredCredentialFolder("carplay").absolutePath}"
     }
@@ -191,17 +280,45 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     fun scanAndroidAutoCredentials(): String {
         val current = _uiState.value.settings
         val updated = autoImportAndroidAutoCredentials(current, forceRescan = true)
-        if (updated != current || (updated.aaClientCertUri.isNotBlank() && updated.aaClientKeyUri.isNotBlank())) {
-            updateSettings(updated)
-            return "Loaded Android Auto TLS cert & key"
+        if (updated.aaClientCertUri.isNotBlank() && updated.aaClientKeyUri.isNotBlank()) {
+            val validation = AndroidAutoKeyStore.validateCredentials(
+                appContext,
+                updated.aaClientCertUri,
+                updated.aaClientKeyUri
+            )
+            return validation.fold(
+                onSuccess = {
+                    updateSettings(updated)
+                    _uiState.update { it.copy(errorMessage = null) }
+                    "Loaded & verified Android Auto TLS cert & key"
+                },
+                onFailure = { err ->
+                    val msg = err.message ?: "Invalid Android Auto cert/key pair"
+                    _uiState.update { it.copy(errorMessage = msg) }
+                    msg
+                }
+            )
         }
         return "Place AA cert & key in assets/aa or ${preferredCredentialFolder("aa").absolutePath}"
     }
 
     fun reportPickerUnavailable(kind: String) {
-        _uiState.value = _uiState.value.copy(
-            errorMessage = "No system file picker available for $kind."
-        )
+        _uiState.update {
+            it.copy(errorMessage = "No system file picker available for $kind.")
+        }
+    }
+
+    fun reportError(message: String) {
+        _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun requiresCarPlayVpnConsent(transportOverride: CarPlayTransportMode? = null): Boolean {
+        val transport = transportOverride ?: _uiState.value.settings.carPlayTransport
+        return transport == CarPlayTransportMode.WIRED && VpnService.prepare(appContext) != null
+    }
+
+    fun consumePendingCarPlayVpnRequest() {
+        _uiState.update { it.copy(pendingCarPlayVpnRequest = 0) }
     }
 
     fun importOemIcon(uri: Uri) {
@@ -235,10 +352,12 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             scope.launch(Dispatchers.Main.immediate) {
                 val updated = _uiState.value.settings.copy(oemIconPath = path)
                 settingsStore.save(updated)
-                _uiState.value = _uiState.value.copy(
-                    settings = updated,
-                    oemIconBitmap = bitmap
-                )
+                _uiState.update {
+                    it.copy(
+                        settings = updated,
+                        oemIconBitmap = bitmap
+                    )
+                }
             }
         }
     }
@@ -251,10 +370,12 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         runCatching { File(File(appContext.filesDir, "oem"), "oem_icon.png").delete() }
         val updated = _uiState.value.settings.copy(oemIconPath = "")
         settingsStore.save(updated)
-        _uiState.value = _uiState.value.copy(
-            settings = updated,
-            oemIconBitmap = null
-        )
+        _uiState.update {
+            it.copy(
+                settings = updated,
+                oemIconBitmap = null
+            )
+        }
     }
 
     private fun loadOemBitmap(path: String): Bitmap? {
@@ -268,41 +389,75 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         val usb = usbManager.listDevices()
         val bt = bluetoothManager.bondedDevices()
         val wifi = wifiDirectManager.inspectCapabilities()
-        _uiState.value = _uiState.value.copy(
-            usbDevices = usb,
-            bondedPhones = bt,
-            wifiCapabilities = wifi
-        )
+        _uiState.update {
+            it.copy(
+                usbDevices = usb,
+                bondedPhones = bt,
+                wifiCapabilities = wifi
+            )
+        }
     }
 
-    fun startCarPlay(transportOverride: CarPlayTransportMode? = null) {
+    fun startCarPlay(transportOverride: CarPlayTransportMode? = null, usbDevice: UsbDevice? = null) {
         androidAutoAdapter.stop()
         val settings = _uiState.value.settings
         val transport = transportOverride ?: settings.carPlayTransport
+        val config = settings.toCarPlayConfig(transport)
         activeCarPlayTransport = transport
         activeAaTransport = null
+        activeWiredUsbDevice = if (transport == CarPlayTransportMode.WIRED) usbDevice else null
+        activeSessionUsbDeviceId = activeWiredUsbDevice?.deviceId
+        if (config.mfiMode == CarPlayMfiMode.LOCAL_FILES && !config.hasLocalPkcsCredentials()) {
+            val msg = "Missing CarPlay .p7b certificate or .pk8 private key"
+            _uiState.update {
+                it.copy(
+                    activeMode = ProjectionMode.CARPLAY,
+                    activeTransportLabel = if (transport == CarPlayTransportMode.WIRELESS) "Wireless" else "Wired USB",
+                    connectionStatus = "CarPlay Credentials Missing",
+                    detailText = msg,
+                    isStreaming = false,
+                    errorMessage = msg
+                )
+            }
+            return
+        }
         val transportCode = if (transport == CarPlayTransportMode.WIRELESS) {
             NativeEngine.TRANSPORT_WIFI_DIRECT
         } else {
             NativeEngine.TRANSPORT_USB
         }
-        if (NativeEngine.isLoaded) {
-            NativeEngine.disconnect()
-            NativeEngine.onDeviceDetected(NativeEngine.DEVICE_IOS, transportCode)
-            NativeEngine.startConnection()
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                NativeEngine.disconnect()
+                NativeEngine.onDeviceDetected(NativeEngine.DEVICE_IOS, transportCode)
+                NativeEngine.startConnection()
+            }
         }
-        _uiState.value = _uiState.value.copy(
-            activeMode = ProjectionMode.CARPLAY,
-            activeTransportLabel = if (transport == CarPlayTransportMode.WIRELESS) "Wireless" else "Wired USB",
-            connectionStatus = "Starting Apple CarPlay...",
-            detailText = "Credentials: .p7b + .pk8",
-            isStreaming = false,
-            errorMessage = null
-        )
-        OpenDriveService.start(appContext, "Apple CarPlay (${transport.name})")
-        val result = carPlayAdapter.start(settings.toCarPlayConfig(transport))
-        if (result.isFailure) {
-            OpenDriveService.stop(appContext)
+        _uiState.update {
+            it.copy(
+                activeMode = ProjectionMode.CARPLAY,
+                activeTransportLabel = if (transport == CarPlayTransportMode.WIRELESS) "Wireless" else "Wired USB",
+                connectionStatus = "Starting Apple CarPlay...",
+                detailText = "Credentials: .p7b + .pk8",
+                isStreaming = false,
+                errorMessage = null
+            )
+        }
+        val result = carPlayAdapter.start(config) {
+            androidAutoAdapter.awaitStopped(1_500L)
+        }
+        if (result.isSuccess) {
+            OpenDriveService.start(appContext, "Apple CarPlay (${transport.name})")
+        } else {
+            val msg = result.exceptionOrNull()?.message ?: "Failed to start Apple CarPlay"
+            _uiState.update {
+                it.copy(
+                    connectionStatus = "CarPlay Failed",
+                    detailText = msg,
+                    isStreaming = false,
+                    errorMessage = msg
+                )
+            }
         }
         refreshTelemetry()
     }
@@ -314,53 +469,78 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         carPlayAdapter.stop()
         val settings = _uiState.value.settings
         val transport = transportOverride ?: settings.aaTransport
+        val config = settings.toAndroidAutoConfig(transport)
         activeAaTransport = transport
         activeCarPlayTransport = null
+        activeWiredUsbDevice = if (transport == AndroidAutoTransportMode.WIRED_USB) usbDevice else null
+        activeSessionUsbDeviceId = activeWiredUsbDevice?.deviceId
         val transportCode = when (transport) {
             AndroidAutoTransportMode.WIRED_USB -> NativeEngine.TRANSPORT_USB
             AndroidAutoTransportMode.WIRELESS_NATIVE -> NativeEngine.TRANSPORT_WIFI_DIRECT
             AndroidAutoTransportMode.HEADUNIT_SERVER_TCP -> NativeEngine.TRANSPORT_WIFI_TCP
         }
-        if (NativeEngine.isLoaded) {
-            NativeEngine.disconnect()
-            NativeEngine.onDeviceDetected(NativeEngine.DEVICE_ANDROID, transportCode)
-            NativeEngine.startConnection()
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                NativeEngine.disconnect()
+                NativeEngine.onDeviceDetected(NativeEngine.DEVICE_ANDROID, transportCode)
+                NativeEngine.startConnection()
+            }
         }
         val label = when (transport) {
             AndroidAutoTransportMode.WIRED_USB -> "Wired USB"
             AndroidAutoTransportMode.WIRELESS_NATIVE -> "Wireless Native"
             AndroidAutoTransportMode.HEADUNIT_SERVER_TCP -> "Headunit TCP"
         }
-        _uiState.value = _uiState.value.copy(
-            activeMode = ProjectionMode.ANDROID_AUTO,
-            activeTransportLabel = label,
-            connectionStatus = "Starting Android Auto...",
-            detailText = label,
-            isStreaming = false,
-            errorMessage = null
-        )
-        OpenDriveService.start(appContext, "Android Auto ($label)")
-        androidAutoAdapter.start(settings.toAndroidAutoConfig(transport), usbDevice)
+        _uiState.update {
+            it.copy(
+                activeMode = ProjectionMode.ANDROID_AUTO,
+                activeTransportLabel = label,
+                connectionStatus = "Starting Android Auto...",
+                detailText = label,
+                isStreaming = false,
+                errorMessage = null
+            )
+        }
+        val result = androidAutoAdapter.start(config, usbDevice)
+        if (result.isSuccess) {
+            OpenDriveService.start(appContext, "Android Auto ($label)")
+        } else {
+            val msg = result.exceptionOrNull()?.message ?: "Failed to start Android Auto"
+            _uiState.update {
+                it.copy(
+                    connectionStatus = "Android Auto Failed",
+                    detailText = msg,
+                    isStreaming = false,
+                    errorMessage = msg
+                )
+            }
+        }
         refreshTelemetry()
     }
 
     fun stopActiveSession() {
         activeCarPlayTransport = null
         activeAaTransport = null
+        activeWiredUsbDevice = null
+        activeSessionUsbDeviceId = null
         carPlayAdapter.stop()
         androidAutoAdapter.stop()
-        if (NativeEngine.isLoaded) {
-            NativeEngine.disconnect()
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                NativeEngine.disconnect()
+            }
         }
         OpenDriveService.stop(appContext)
-        _uiState.value = _uiState.value.copy(
-            activeMode = null,
-            activeTransportLabel = "",
-            connectionStatus = "Disconnected",
-            detailText = "Connect an iPhone or Android device via USB or start Wireless mode.",
-            isStreaming = false,
-            errorMessage = null
-        )
+        _uiState.update {
+            it.copy(
+                activeMode = null,
+                activeTransportLabel = "",
+                connectionStatus = "Disconnected",
+                detailText = "Connect an iPhone or Android device via USB or start Wireless mode.",
+                isStreaming = false,
+                errorMessage = null
+            )
+        }
         refreshTelemetry()
     }
 
@@ -418,7 +598,13 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 }
             }
             ProjectionMode.ANDROID_AUTO -> {
-                startAndroidAuto(activeAaTransport ?: _uiState.value.settings.aaTransport)
+                val targetTransport = activeAaTransport ?: _uiState.value.settings.aaTransport
+                val usbDev = if (targetTransport == AndroidAutoTransportMode.WIRED_USB) {
+                    activeWiredUsbDevice
+                } else {
+                    null
+                }
+                startAndroidAuto(targetTransport, usbDev)
             }
             null -> Unit
         }
@@ -442,56 +628,92 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
 
     fun handleUsbDetached(device: UsbDevice) {
         refreshHardwareInventory()
+        if (activeWiredUsbDevice?.deviceId == device.deviceId) {
+            activeWiredUsbDevice = null
+        }
         val role = usbManager.classifyDevice(device)
-        if (NativeEngine.isLoaded) {
-            val devCode = when (role) {
-                DetectedUsbRole.APPLE_IPHONE -> NativeEngine.DEVICE_IOS
-                DetectedUsbRole.ANDROID_PHONE -> NativeEngine.DEVICE_ANDROID
-                else -> NativeEngine.DEVICE_UNKNOWN
+        synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                val devCode = when (role) {
+                    DetectedUsbRole.APPLE_IPHONE -> NativeEngine.DEVICE_IOS
+                    DetectedUsbRole.ANDROID_PHONE -> NativeEngine.DEVICE_ANDROID
+                    else -> NativeEngine.DEVICE_UNKNOWN
+                }
+                if (devCode != NativeEngine.DEVICE_UNKNOWN) {
+                    NativeEngine.onDeviceRemoved(devCode, NativeEngine.TRANSPORT_USB)
+                }
             }
-            if (devCode != NativeEngine.DEVICE_UNKNOWN) {
-                NativeEngine.onDeviceRemoved(devCode, NativeEngine.TRANSPORT_USB)
-            }
+        }
+        val cur = _uiState.value
+        if (cur.isStreaming && activeSessionUsbDeviceId == device.deviceId) {
+            stopActiveSession()
+            return
         }
         refreshTelemetry()
     }
 
     fun handleLaunchIntent(intent: Intent?) {
         if (intent == null) return
-        if (intent.action == android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED) {
-            val device = androidx.core.content.IntentCompat.getParcelableExtra(
-                intent,
-                android.hardware.usb.UsbManager.EXTRA_DEVICE,
-                UsbDevice::class.java
-            )
-            if (device != null) {
-                handleUsbAttached(device)
+        when (intent.action) {
+            android.hardware.usb.UsbManager.ACTION_USB_DEVICE_ATTACHED -> {
+                val device = androidx.core.content.IntentCompat.getParcelableExtra(
+                    intent,
+                    android.hardware.usb.UsbManager.EXTRA_DEVICE,
+                    UsbDevice::class.java
+                )
+                if (device != null) {
+                    handleUsbAttached(device)
+                }
+            }
+            android.hardware.usb.UsbManager.ACTION_USB_ACCESSORY_ATTACHED -> {
+                refreshHardwareInventory()
+                if (_uiState.value.settings.autoConnectUsb && _uiState.value.activeMode == null) {
+                    val aaDev = usbManager.listDevices().firstOrNull {
+                        it.role == DetectedUsbRole.ANDROID_PHONE && it.hasPermission
+                    }?.device
+                    startAndroidAuto(AndroidAutoTransportMode.WIRED_USB, aaDev)
+                }
             }
         }
     }
 
     private fun handlePermittedUsbDevice(device: UsbDevice, role: DetectedUsbRole) {
+        if (role == DetectedUsbRole.MFI_CH341_BRIDGE) {
+            if (_uiState.value.activeMode == ProjectionMode.CARPLAY) {
+                carPlayAdapter.reconnectMfi()
+            }
+            return
+        }
         if (!_uiState.value.settings.autoConnectUsb) return
         if (_uiState.value.activeMode != null) return
         when (role) {
-            DetectedUsbRole.APPLE_IPHONE -> startCarPlay(CarPlayTransportMode.WIRED)
-            DetectedUsbRole.ANDROID_PHONE -> startAndroidAuto(AndroidAutoTransportMode.WIRED_USB, device)
-            DetectedUsbRole.MFI_CH341_BRIDGE -> {
-                if (_uiState.value.activeMode == ProjectionMode.CARPLAY) {
-                    carPlayAdapter.reconnectMfi()
+            DetectedUsbRole.APPLE_IPHONE -> {
+                if (requiresCarPlayVpnConsent(CarPlayTransportMode.WIRED)) {
+                    activeWiredUsbDevice = device
+                    _uiState.update {
+                        it.copy(pendingCarPlayVpnRequest = it.pendingCarPlayVpnRequest + 1)
+                    }
+                } else {
+                    startCarPlay(CarPlayTransportMode.WIRED, device)
                 }
             }
+            DetectedUsbRole.ANDROID_PHONE -> startAndroidAuto(AndroidAutoTransportMode.WIRED_USB, device)
+            DetectedUsbRole.MFI_CH341_BRIDGE,
             DetectedUsbRole.UNKNOWN -> Unit
         }
     }
 
+    fun getPendingWiredUsbDevice(): UsbDevice? = activeWiredUsbDevice
+
     private fun refreshTelemetry() {
-        val snapshot = if (NativeEngine.isLoaded) {
-            runCatching { NativeEngine.getProtocolTelemetrySnapshot() }.getOrDefault("")
-        } else {
-            ""
+        val snapshot = synchronized(nativeEngineLock) {
+            if (NativeEngine.isLoaded) {
+                runCatching { NativeEngine.getProtocolTelemetrySnapshot() }.getOrDefault("")
+            } else {
+                ""
+            }
         }
-        _uiState.value = _uiState.value.copy(rustTelemetry = snapshot)
+        _uiState.update { it.copy(rustTelemetry = snapshot) }
     }
 
     private fun preferredCredentialFolder(dirName: String): File {
@@ -686,9 +908,14 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     }
 
     private fun readHeaderBytes(input: java.io.InputStream): ByteArray? {
-        val buf = ByteArray(512)
-        val count = input.read(buf)
-        return if (count > 0) buf.copyOf(count) else null
+        val buf = ByteArray(2048)
+        var offset = 0
+        while (offset < buf.size) {
+            val count = input.read(buf, offset, buf.size - offset)
+            if (count <= 0) break
+            offset += count
+        }
+        return if (offset > 0) buf.copyOf(offset) else null
     }
 
     companion object {

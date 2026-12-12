@@ -55,22 +55,23 @@ class StandardUsbProjectionConnection(
                 return@withContext false
             }
             usbDeviceConnected = UsbDeviceCompat(device)
+            consecutiveReadErrors = 0
+            firstErrorTimeMs = 0L
+            lastSuccessTimeMs = SystemClock.elapsedRealtime()
             true
         }
     }
 
     override fun disconnect() {
-        val early = usbDeviceConnection
-        runCatching { early?.close() }
         synchronized(stateLock) {
             val retiring = usbDeviceConnection
-            if (retiring !== early) runCatching { retiring?.close() }
             endpointIn = null
             endpointOut = null
             val iface = usbInterface
             if (retiring != null && iface != null) {
                 runCatching { retiring.releaseInterface(iface) }
             }
+            runCatching { retiring?.close() }
             usbDeviceConnection = null
             usbInterface = null
             usbDeviceConnected = null
@@ -123,7 +124,7 @@ class StandardUsbProjectionConnection(
                             firstErrorTimeMs = SystemClock.elapsedRealtime()
                         }
                     }
-                    if (SystemClock.elapsedRealtime() - firstErrorTimeMs > 60_000L) {
+                    if (SystemClock.elapsedRealtime() - firstErrorTimeMs > 3_000L) {
                         disconnect()
                         return -1
                     }

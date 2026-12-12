@@ -100,20 +100,13 @@ class LocalMfiAuthenticationClient private constructor(
             try {
                 val certificates = CertificateFactory.getInstance("X.509")
                     .generateCertificates(ByteArrayInputStream(certificateBytes))
-                val leaf = certificates.firstOrNull()
-                    ?: throw MfiInvalidDataException("Local PKCS#7 certificate contains no certificates")
-                val keyAlgorithm = leaf.publicKey.algorithm.uppercase()
-                val (signatureAlgorithm, protocolMajor) = when (keyAlgorithm) {
-                    "EC", "ECDSA" -> "NONEwithECDSA" to 3
-                    "RSA" -> "NONEwithRSA" to 2
-                    else -> throw MfiInvalidDataException(
-                        "Unsupported local MFi public key algorithm '${leaf.publicKey.algorithm}'",
-                    )
+                if (certificates.isEmpty()) {
+                    throw MfiInvalidDataException("Local PKCS#7 certificate contains no certificates")
                 }
-                val privateKey = KeyFactory.getInstance(
-                    if (keyAlgorithm == "ECDSA") "EC" else keyAlgorithm,
-                ).generatePrivate(PKCS8EncodedKeySpec(privateKeyBytes.copyOf()))
-                verifyKeyPair(privateKey, leaf, signatureAlgorithm)
+                val (leaf, privateKey, signatureAlgorithm, protocolMajor) = resolveMatchingKeyPair(
+                    certificates,
+                    privateKeyBytes,
+                )
                 return LocalMfiAuthenticationClient(
                     certificateBytes = certificateBytes,
                     privateKey = privateKey,
@@ -130,28 +123,66 @@ class LocalMfiAuthenticationClient private constructor(
             }
         }
 
-        private fun verifyKeyPair(
+        private fun resolveMatchingKeyPair(
+            certificates: Collection<Certificate>,
+            privateKeyBytes: ByteArray,
+        ): ResolvedKeyPair {
+            var lastUnsupported: String? = null
+            val parsedPrivateKeys = HashMap<String, PrivateKey>()
+            for (cert in certificates) {
+                val keyAlgorithm = cert.publicKey.algorithm.uppercase()
+                val mapping = when (keyAlgorithm) {
+                    "EC", "ECDSA" -> "EC" to ("NONEwithECDSA" to 3)
+                    "RSA" -> "RSA" to ("NONEwithRSA" to 2)
+                    else -> {
+                        lastUnsupported = cert.publicKey.algorithm
+                        continue
+                    }
+                }
+                val kfAlg = mapping.first
+                val (sigAlg, major) = mapping.second
+                val priv = parsedPrivateKeys[kfAlg] ?: runCatching {
+                    KeyFactory.getInstance(kfAlg).generatePrivate(PKCS8EncodedKeySpec(privateKeyBytes.copyOf()))
+                }.getOrNull()?.also { parsedPrivateKeys[kfAlg] = it } ?: continue
+                if (keyPairMatches(priv, cert, sigAlg)) {
+                    return ResolvedKeyPair(cert, priv, sigAlg, major)
+                }
+            }
+            if (parsedPrivateKeys.isEmpty() && lastUnsupported != null) {
+                throw MfiInvalidDataException("Unsupported local MFi public key algorithm '$lastUnsupported'")
+            }
+            if (parsedPrivateKeys.isEmpty()) {
+                val firstAlg = certificates.first().publicKey.algorithm
+                val kfAlg = if (firstAlg.equals("ECDSA", ignoreCase = true)) "EC" else firstAlg
+                KeyFactory.getInstance(kfAlg).generatePrivate(PKCS8EncodedKeySpec(privateKeyBytes.copyOf()))
+            }
+            throw MfiInvalidDataException("Local MFi private key does not match the certificate public key")
+        }
+
+        private data class ResolvedKeyPair(
+            val leaf: Certificate,
+            val privateKey: PrivateKey,
+            val signatureAlgorithm: String,
+            val protocolMajor: Int,
+        )
+
+        private fun keyPairMatches(
             privateKey: PrivateKey,
             certificate: Certificate,
             signatureAlgorithm: String,
-        ) {
+        ): Boolean = runCatching {
             val probe = ByteArray(KEY_MATCH_PROBE_BYTES) { (it + 1).toByte() }
             val signature = Signature.getInstance(signatureAlgorithm).run {
                 initSign(privateKey)
                 update(probe)
                 sign()
             }
-            val matches = Signature.getInstance(signatureAlgorithm).run {
+            Signature.getInstance(signatureAlgorithm).run {
                 initVerify(certificate.publicKey)
                 update(probe)
                 verify(signature)
             }
-            if (!matches) {
-                throw MfiInvalidDataException(
-                    "Local MFi private key does not match the certificate public key",
-                )
-            }
-        }
+        }.getOrDefault(false)
 
         private fun derEcdsaToRaw(derSignature: ByteArray): ByteArray {
             val sequence = ASN1Sequence.getInstance(derSignature)

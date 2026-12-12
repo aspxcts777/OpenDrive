@@ -11,11 +11,12 @@ import androidx.core.content.IntentCompat
 
 /**
  * Permission-aware BroadcastReceiver for USB attach, detach, and runtime permission grants.
+ * Supports both explicit manifest-targeted PendingIntent broadcasts and dynamic attach/detach hooks.
  */
 class UsbPermissionReceiver(
-    private val onAttached: (UsbDevice) -> Unit,
-    private val onDetached: (UsbDevice) -> Unit,
-    private val onPermissionResult: (UsbDevice, Boolean) -> Unit
+    private val onAttached: ((UsbDevice) -> Unit)? = null,
+    private val onDetached: ((UsbDevice) -> Unit)? = null,
+    private val onPermissionResult: ((UsbDevice, Boolean) -> Unit)? = null
 ) : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -31,14 +32,15 @@ class UsbPermissionReceiver(
                     AndroidUsbManager.EXTRA_PERMISSION_GRANTED,
                     false
                 )
-                onPermissionResult(device, granted)
+                (onPermissionResult ?: activePermissionCallback)?.invoke(device, granted)
             }
-            AndroidUsbManager.ACTION_USB_DEVICE_ATTACHED -> onAttached(device)
-            AndroidUsbManager.ACTION_USB_DEVICE_DETACHED -> onDetached(device)
+            AndroidUsbManager.ACTION_USB_DEVICE_ATTACHED -> onAttached?.invoke(device)
+            AndroidUsbManager.ACTION_USB_DEVICE_DETACHED -> onDetached?.invoke(device)
         }
     }
 
     fun register(context: Context) {
+        activePermissionCallback = onPermissionResult
         val filter = IntentFilter().apply {
             addAction(ACTION_USB_PERMISSION)
             addAction(AndroidUsbManager.ACTION_USB_DEVICE_ATTACHED)
@@ -53,10 +55,15 @@ class UsbPermissionReceiver(
     }
 
     fun unregister(context: Context) {
+        if (activePermissionCallback === onPermissionResult) {
+            activePermissionCallback = null
+        }
         runCatching { context.unregisterReceiver(this) }
     }
 
     companion object {
         const val ACTION_USB_PERMISSION = "com.opendrive.USB_PERMISSION"
+        @Volatile
+        private var activePermissionCallback: ((UsbDevice, Boolean) -> Unit)? = null
     }
 }

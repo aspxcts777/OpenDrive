@@ -362,11 +362,21 @@ class CarPlayBonjour(
         } else {
             listOfNotNull(serviceInfo.host)
         }
-        return addresses.firstOrNull { it is Inet6Address && it.isLinkLocalAddress }
+        val preferIpv4 = localAdvertisedAddress is Inet4Address
+        val scopedLinkLocalV6 = addresses.firstOrNull { it is Inet6Address && it.isLinkLocalAddress }
             ?.let(::applyLocalScope)
-            ?: addresses.firstOrNull { it is Inet4Address }
-            ?: addresses.firstOrNull { it is Inet6Address }
-            ?: addresses.firstOrNull()
+            ?.takeIf { it !is Inet6Address || it.scopeId != 0 }
+        return if (preferIpv4) {
+            addresses.firstOrNull { it is Inet4Address }
+                ?: scopedLinkLocalV6
+                ?: addresses.firstOrNull { it is Inet6Address }
+                ?: addresses.firstOrNull()
+        } else {
+            scopedLinkLocalV6
+                ?: addresses.firstOrNull { it is Inet4Address }
+                ?: addresses.firstOrNull { it is Inet6Address }
+                ?: addresses.firstOrNull()
+        }
     }
 
     private fun applyLocalScope(address: InetAddress): InetAddress {

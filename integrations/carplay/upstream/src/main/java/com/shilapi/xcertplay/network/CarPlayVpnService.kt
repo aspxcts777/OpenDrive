@@ -174,7 +174,12 @@ class CarPlayVpnService : VpnService() {
     fun isAttached(): Boolean = active.get() && attachment != null
 
     override fun onDestroy() {
-        detach()
+        if (active.get()) {
+            Thread({ detach() }, "airplay-service-destroy").apply {
+                isDaemon = true
+                start()
+            }
+        }
         super.onDestroy()
     }
 

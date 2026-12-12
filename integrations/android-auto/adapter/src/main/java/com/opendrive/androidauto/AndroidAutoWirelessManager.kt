@@ -63,25 +63,26 @@ class AndroidAutoWirelessManager(
     private val running = AtomicBoolean(false)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var serverSocket: ServerSocket? = null
+    @Volatile private var serverSocket: ServerSocket? = null
     private var tcpAcceptThread: Thread? = null
-    private var rfcommServerSocket: BluetoothServerSocket? = null
+    @Volatile private var rfcommServerSocket: BluetoothServerSocket? = null
     private var rfcommAcceptThread: Thread? = null
     private var rfcommPokeThread: Thread? = null
     private val activeBtSockets = CopyOnWriteArrayList<BluetoothSocket>()
 
-    private var nsdManager: NsdManager? = null
-    private var nsdListener: NsdManager.RegistrationListener? = null
-    private var localOnlyHotspot: WifiManager.LocalOnlyHotspotReservation? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
-    private var p2pManager: WifiP2pManager? = null
-    private var p2pChannel: WifiP2pManager.Channel? = null
+    @Volatile private var nsdManager: NsdManager? = null
+    @Volatile private var nsdListener: NsdManager.RegistrationListener? = null
+    @Volatile private var localOnlyHotspot: WifiManager.LocalOnlyHotspotReservation? = null
+    @Volatile private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile private var p2pManager: WifiP2pManager? = null
+    @Volatile private var p2pChannel: WifiP2pManager.Channel? = null
 
     @Volatile private var currentCreds: WifiCreds? = null
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val preStartIfaces = snapshotInterfaceNames()
+        acquireMulticastLock()
         startTcpServer()
         registerNsd()
         when (config.hotspotMode) {
@@ -100,6 +101,9 @@ class AndroidAutoWirelessManager(
         rfcommServerSocket = null
         activeBtSockets.forEach { sock -> runCatching { sock.close() } }
         activeBtSockets.clear()
+        rfcommAcceptThread?.interrupt()
+        rfcommPokeThread?.interrupt()
+        tcpAcceptThread?.interrupt()
         runCatching { serverSocket?.close() }
         serverSocket = null
         unregisterNsd()
@@ -113,9 +117,34 @@ class AndroidAutoWirelessManager(
             if (mgr != null && ch != null) {
                 mgr.removeGroup(ch, null)
             }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                ch?.close()
+            }
         }
         p2pManager = null
         p2pChannel = null
+    }
+
+    private fun acquireMulticastLock() {
+        if (multicastLock?.isHeld == true) return
+        val wifiMgr = appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        runCatching {
+            val lock = wifiMgr.createMulticastLock("opendrive-aa-mdns").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+            multicastLock = lock
+        }
+    }
+
+    fun awaitClosed(timeoutMillis: Long) {
+        val deadline = System.currentTimeMillis() + timeoutMillis.coerceAtLeast(0L)
+        listOf(rfcommPokeThread, rfcommAcceptThread, tcpAcceptThread).forEach { thread ->
+            val remaining = (deadline - System.currentTimeMillis()).coerceAtLeast(1L)
+            if (thread != null && thread.isAlive && Thread.currentThread() !== thread) {
+                runCatching { thread.join(remaining) }
+            }
+        }
     }
 
     private fun startTcpServer() {
@@ -313,6 +342,11 @@ class AndroidAutoWirelessManager(
             }
             if (running.get()) {
                 AppLog.w("AndroidAutoWirelessManager: Wi-Fi Direct group did not yield an IP, falling back to LocalOnlyHotspot")
+                runCatching { mgr.removeGroup(channel, null) }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    runCatching { channel.close() }
+                }
+                p2pChannel = null
                 startLocalOnlyHotspot(preStartIfaces)
             }
         }, "OpenDrive-AA-P2pWait").apply {
@@ -346,11 +380,12 @@ class AndroidAutoWirelessManager(
                 }
                 val (ssid, psk, bssid, secMode) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     val cfg = reservation.softApConfiguration
+                    val resolvedPsk = cfg?.passphrase.orEmpty()
                     TripleAndSec(
                         ssid = unquote(cfg?.ssid) ?: "OpenDriveAA",
-                        psk = cfg?.passphrase.orEmpty(),
+                        psk = resolvedPsk,
                         bssid = cfg?.bssid?.toString().orEmpty(),
-                        sec = mapSoftApSecurity(cfg?.securityType)
+                        sec = if (resolvedPsk.isBlank()) Wireless.SecurityMode.OPEN else mapSoftApSecurity(cfg?.securityType)
                     )
                 } else {
                     @Suppress("DEPRECATION")
@@ -399,7 +434,13 @@ class AndroidAutoWirelessManager(
                 }
                 val fallbackIp = findLocalHotspotIp(preStartIfaces, preferP2p = false)
                 if (fallbackIp != null) {
-                    currentCreds = WifiCreds("OpenDrive-LAN", "", "", fallbackIp)
+                    currentCreds = WifiCreds(
+                        ssid = "OpenDrive-LAN",
+                        passphrase = "",
+                        bssid = "",
+                        localIp = fallbackIp,
+                        securityMode = Wireless.SecurityMode.OPEN
+                    )
                     onStatus("LAN", fallbackIp, "Listening on $fallbackIp:$AA_TCP_PORT")
                 } else {
                     onError("Failed to start hotspot (reason=$reason)")
@@ -486,13 +527,18 @@ class AndroidAutoWirelessManager(
             val candidates = selectBluetoothCandidates(adapter)
             for (device in candidates) {
                 if (!running.get()) break
+                var sock: BluetoothSocket? = null
                 try {
                     AppLog.i("AndroidAutoWirelessManager: poking Bluetooth AA UUID on ${device.name ?: device.address} (${device.address})")
-                    val sock = device.createRfcommSocketToServiceRecord(AA_UUID)
+                    sock = device.createRfcommSocketToServiceRecord(AA_UUID)
                     activeBtSockets.add(sock)
                     sock.connect()
                     handleRfcommSocket(sock)
                 } catch (e: Exception) {
+                    sock?.let { s ->
+                        activeBtSockets.remove(s)
+                        runCatching { s.close() }
+                    }
                     AppLog.w("AndroidAutoWirelessManager: BT poke to ${device.address} failed: ${e.message}")
                 }
             }
@@ -561,6 +607,10 @@ class AndroidAutoWirelessManager(
                         }
                     }
                 }
+            }
+        } catch (e: Exception) {
+            if (running.get()) {
+                AppLog.i("AndroidAutoWirelessManager: RFCOMM control connection ended: ${e.message ?: e.javaClass.simpleName}")
             }
         } finally {
             activeBtSockets.remove(socket)
@@ -672,11 +722,10 @@ class AndroidAutoWirelessManager(
             NetworkInterface.getNetworkInterfaces().toList()
         }.getOrDefault(emptyList())
         val preferred = candidates.firstOrNull { iface ->
+            val n = iface.name.lowercase()
             iface.isUp && !iface.isLoopback && iface.hardwareAddress != null &&
-                (iface.name !in preStartIfaces ||
-                    iface.name.contains("ap", ignoreCase = true) ||
-                    iface.name.contains("p2p", ignoreCase = true) ||
-                    iface.name.contains("swlan", ignoreCase = true))
+                ((preStartIfaces.isNotEmpty() && iface.name !in preStartIfaces) ||
+                    n.contains("ap") || n.contains("p2p") || n.contains("swlan"))
         } ?: candidates.firstOrNull { iface ->
             iface.isUp && !iface.isLoopback && iface.hardwareAddress != null &&
                 iface.name.contains("wlan", ignoreCase = true)
@@ -691,13 +740,14 @@ class AndroidAutoWirelessManager(
         var fallbackOther: String? = null
         for (iface in interfaces) {
             if (!iface.isUp || iface.isLoopback) continue
+            val n = iface.name.lowercase()
+            if (n.startsWith("tun") || n.startsWith("rmnet") || n.startsWith("dummy")) continue
             val addrs = iface.inetAddresses
             while (addrs.hasMoreElements()) {
                 val addr = addrs.nextElement()
-                if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                     val host = addr.hostAddress ?: continue
-                    val n = iface.name.lowercase()
-                    val isNew = iface.name !in preStartIfaces
+                    val isNew = preStartIfaces.isNotEmpty() && iface.name !in preStartIfaces
                     when {
                         preferP2p && n.contains("p2p") -> return host
                         isNew && (n.contains("ap") || n.contains("p2p") || n.contains("swlan") || n.contains("wlan")) -> return host
