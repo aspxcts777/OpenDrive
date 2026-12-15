@@ -99,6 +99,9 @@ fun ProjectionScreen(
         }
         AndroidView(
             modifier = surfaceModifier,
+            update = { view ->
+                view.requestLayout()
+            },
             factory = { ctx ->
                 var gestureSequenceActive = false
                 var gestureTracking = false
@@ -192,10 +195,6 @@ fun ProjectionScreen(
             Column(
                 modifier = Modifier
                     .align(Alignment.Center)
-                    .padding(24.dp)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(Color(0xEE111622))
-                    .border(1.dp, mode.accentColor.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
                     .padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)

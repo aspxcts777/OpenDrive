@@ -38,7 +38,15 @@ class AndroidAutoAudioPipeline(
     ) {
         val queue = LinkedBlockingQueue<ByteArray>(MAX_QUEUED_CHUNKS)
         val active = AtomicBoolean(true)
+        private var playbackStarted = channel != Channel.ID_AUD
+        private var prebufferedBytes = 0
+        private val startThresholdBytes = if (channel == Channel.ID_AUD) {
+            (sampleRate * channelCount * 2 * 180) / 1000
+        } else {
+            0
+        }
         val worker = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             while (active.get()) {
                 val pcm = try {
                     queue.take()
@@ -48,7 +56,14 @@ class AndroidAutoAudioPipeline(
                 if (!active.get()) break
                 runCatching {
                     pcmFilter?.invoke(pcm, 0, pcm.size, sampleRate, channelCount)
-                    track.write(pcm, 0, pcm.size)
+                    val written = track.write(pcm, 0, pcm.size, AudioTrack.WRITE_BLOCKING)
+                    if (!playbackStarted && written > 0) {
+                        prebufferedBytes += written
+                        if (prebufferedBytes >= startThresholdBytes) {
+                            track.play()
+                            playbackStarted = true
+                        }
+                    }
                 }.onFailure { err ->
                     if (active.get()) {
                         AppLog.w("AndroidAutoAudioPipeline: write error ch=$channel: ${err.message}")
@@ -167,7 +182,7 @@ class AndroidAutoAudioPipeline(
             .coerceAtLeast(8192)
         val channelCount = if (channelMask == AudioFormat.CHANNEL_OUT_STEREO) 2 else 1
         val targetBuf = if (channel == Channel.ID_AUD) {
-            maxOf(minBuf * 4, sampleRate * channelCount * 2 * 300 / 1000)
+            maxOf(minBuf * 6, sampleRate * channelCount * 2 * 550 / 1000)
         } else {
             minBuf * 2
         }
@@ -189,7 +204,9 @@ class AndroidAutoAudioPipeline(
                 .setBufferSizeInBytes(targetBuf)
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build()
-            track.play()
+            if (channel != Channel.ID_AUD) {
+                track.play()
+            }
             val filter = if (channel == Channel.ID_AUD) mediaPcmFilterFactory?.invoke() else null
             sinks[channel] = ChannelSink(channel, track, sampleRate, channelCount, filter)
             AppLog.i(
@@ -219,6 +236,11 @@ class AndroidAutoAudioPipeline(
         stopMicrophone()
         val rates = listOf(MicCaptureFormat.SAMPLE_RATE_HZ, MicCaptureFormat.FALLBACK_SAMPLE_RATE_HZ)
         var chosenRecord: AudioRecord? = null
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.DEFAULT
+        )
         for (rate in rates) {
             val minBuf = AudioRecord.getMinBufferSize(
                 rate,
@@ -232,26 +254,29 @@ class AndroidAutoAudioPipeline(
                 (rate / 100) * 2 * 2
             }
             val bufferSize = maxOf(minBuf, chunkBytes * 4)
-            val record = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    rate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufferSize
-                )
-            } catch (e: Throwable) {
-                AppLog.e("AndroidAutoAudioPipeline: failed to create AudioRecord rate=$rate", e)
-                null
-            }
-            if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
-                val started = runCatching { record.startRecording() }.isSuccess
-                if (started) {
-                    chosenRecord = record
-                    break
+            for (source in sources) {
+                val record = try {
+                    AudioRecord(
+                        source,
+                        rate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        bufferSize
+                    )
+                } catch (e: Throwable) {
+                    AppLog.e("AndroidAutoAudioPipeline: failed to create AudioRecord rate=$rate src=$source", e)
+                    null
                 }
+                if (record != null && record.state == AudioRecord.STATE_INITIALIZED) {
+                    val started = runCatching { record.startRecording() }.isSuccess
+                    if (started) {
+                        chosenRecord = record
+                        break
+                    }
+                }
+                runCatching { record?.release() }
             }
-            runCatching { record?.release() }
+            if (chosenRecord != null) break
         }
         val record = chosenRecord ?: return false
         audioRecord = record
@@ -303,6 +328,6 @@ class AndroidAutoAudioPipeline(
     )
 
     private companion object {
-        const val MAX_QUEUED_CHUNKS = 32
+        const val MAX_QUEUED_CHUNKS = 256
     }
 }

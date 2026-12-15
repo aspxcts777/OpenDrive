@@ -1574,51 +1574,81 @@ class CarPlayController(
         generation: Int,
         mfi: MfiAuthenticator,
     ): WirelessHotspotInfo {
-        val hotspotMode = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+        val primaryMode = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
             config.wirelessHotspotMode == WirelessHotspotMode.WIFI_P2P
         ) {
             WirelessHotspotMode.LOCAL_ONLY_HOTSPOT
         } else {
             config.wirelessHotspotMode
         }
-        val manager: WirelessHotspotManager = when (hotspotMode) {
-            WirelessHotspotMode.WIFI_P2P ->
-                mfiCertificateWifiP2pCredentials(mfi.readCertificate()).let { credentials ->
-                    WifiP2pGroupManager(
+
+        val candidates = buildList {
+            add(primaryMode)
+            if (primaryMode != WirelessHotspotMode.LOCAL_ONLY_HOTSPOT) {
+                add(WirelessHotspotMode.LOCAL_ONLY_HOTSPOT)
+            }
+            if (primaryMode != WirelessHotspotMode.WIFI_P2P && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(WirelessHotspotMode.WIFI_P2P)
+            }
+            if (primaryMode != WirelessHotspotMode.MANUAL && !config.manualHotspotSsid.isNullOrBlank()) {
+                add(WirelessHotspotMode.MANUAL)
+            }
+        }
+
+        var lastFailure: Exception? = null
+        for (hotspotMode in candidates) {
+            if (isStaleWirelessRun(generation)) {
+                throw lastFailure ?: IOException("Wireless startup cancelled")
+            }
+            val manager: WirelessHotspotManager = try {
+                when (hotspotMode) {
+                    WirelessHotspotMode.WIFI_P2P ->
+                        mfiCertificateWifiP2pCredentials(mfi.readCertificate()).let { credentials ->
+                            WifiP2pGroupManager(
+                                context = appContext,
+                                networkName = credentials.ssid,
+                                passphrase = credentials.passphrase,
+                            )
+                        }
+                    WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> LocalOnlyHotspotManager(appContext)
+                    WirelessHotspotMode.MANUAL -> ManualHotspotManager(
                         context = appContext,
-                        networkName = credentials.ssid,
-                        passphrase = credentials.passphrase,
+                        ssid = config.manualHotspotSsid
+                            ?: throw IOException("Manual hotspot SSID is not configured"),
+                        passphrase = config.manualHotspotPassphrase.orEmpty(),
+                        band = config.manualHotspotBand,
+                        channel = config.manualHotspotChannel,
+                        security = config.manualHotspotSecurity,
                     )
                 }
-            WirelessHotspotMode.LOCAL_ONLY_HOTSPOT -> LocalOnlyHotspotManager(appContext)
-            WirelessHotspotMode.MANUAL -> ManualHotspotManager(
-                context = appContext,
-                ssid = config.manualHotspotSsid
-                    ?: throw IOException("Manual hotspot SSID is not configured"),
-                passphrase = config.manualHotspotPassphrase.orEmpty(),
-                band = config.manualHotspotBand,
-                channel = config.manualHotspotChannel,
-                security = config.manualHotspotSecurity,
-            )
+            } catch (error: Exception) {
+                lastFailure = error
+                debugLog("Hotspot setup ${hotspotMode.name} skipped: ${error.message}")
+                continue
+            }
+
+            hotspot = manager
+            val timeoutMillis = if (hotspotMode == WirelessHotspotMode.WIFI_P2P) {
+                WIFI_P2P_START_TIMEOUT_MILLIS
+            } else {
+                HOTSPOT_START_TIMEOUT_MILLIS
+            }
+            try {
+                return manager.start(timeoutMillis)
+            } catch (failure: Exception) {
+                if (hotspot === manager) hotspot = null
+                closeBestEffort(hotspotMode.name) { manager.close() }
+                if (isStaleWirelessRun(generation)) throw failure
+                lastFailure = failure
+                debugLog("Hotspot ${hotspotMode.name} failed (${failure.message}); trying fallback if available")
+            }
         }
-        hotspot = manager
-        val timeoutMillis = if (hotspotMode == WirelessHotspotMode.WIFI_P2P) {
-            WIFI_P2P_START_TIMEOUT_MILLIS
-        } else {
-            HOTSPOT_START_TIMEOUT_MILLIS
-        }
-        return try {
-            manager.start(timeoutMillis)
-        } catch (failure: Exception) {
-            if (hotspot === manager) hotspot = null
-            closeBestEffort(hotspotMode.name) { manager.close() }
-            if (isStaleWirelessRun(generation)) throw failure
-            throw IOException(
-                "Could not establish ${hotspotMode.name} hotspot: " +
-                    (failure.message ?: failure.javaClass.simpleName),
-                failure,
-            )
-        }
+
+        throw IOException(
+            "Could not establish wireless hotspot: " +
+                (lastFailure?.message ?: lastFailure?.javaClass?.simpleName ?: "Unknown error"),
+            lastFailure,
+        )
     }
 
     private fun isStaleWirelessRun(generation: Int): Boolean =

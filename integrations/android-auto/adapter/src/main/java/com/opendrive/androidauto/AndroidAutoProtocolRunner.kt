@@ -123,6 +123,7 @@ class AndroidAutoProtocolRunner(
         sendHandler = Handler(sThread.looper)
 
         pollThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
             runSessionLoop()
         }, "OpenDrive-AA-Poll").apply {
             isDaemon = true
@@ -645,7 +646,7 @@ class AndroidAutoProtocolRunner(
                         Control.Service.MediaSinkService.VideoConfiguration.newBuilder()
                             .setCodecResolution(resEnum)
                             .setFrameRate(fpsEnum)
-                            .setDensity(config.densityDpi)
+                            .setDensity(AndroidAutoDisplayResolver.effectiveDensityDpi(config.densityDpi, resolvedDisplay))
                             .setPixelAspectRatioE4(10000)
                             .setMarginWidth(0)
                             .setMarginHeight(0)
@@ -769,8 +770,8 @@ class AndroidAutoProtocolRunner(
             .setVehicleId("opendrive-01")
             .setHeadUnitMake(config.headUnitMake)
             .setHeadUnitModel(config.headUnitModel)
-            .setHeadUnitSoftwareBuild("1")
-            .setHeadUnitSoftwareVersion("0.1.0")
+            .setHeadUnitSoftwareBuild("3")
+            .setHeadUnitSoftwareVersion("1.1.0")
             .setDriverPosition(
                 if (config.rightHandDrive) Control.DriverPosition.DRIVER_POSITION_RIGHT
                 else Control.DriverPosition.DRIVER_POSITION_LEFT
@@ -785,8 +786,8 @@ class AndroidAutoProtocolRunner(
                     .setVehicleId("opendrive-01")
                     .setHeadUnitMake(config.headUnitMake)
                     .setHeadUnitModel(config.headUnitModel)
-                    .setHeadUnitSoftwareBuild("1")
-                    .setHeadUnitSoftwareVersion("0.1.0")
+                    .setHeadUnitSoftwareBuild("3")
+                    .setHeadUnitSoftwareVersion("1.1.0")
                     .setVehicleType(1)
                     .build()
             )
@@ -797,8 +798,8 @@ class AndroidAutoProtocolRunner(
     private fun buildHandshakeFailureMessage(failure: HandshakeFailure, detail: String?): String = when {
         failure == HandshakeFailure.PEER_SILENT &&
             config.transport == AndroidAutoTransportMode.HEADUNIT_SERVER_TCP ->
-            "No response from Headunit Server at ${config.targetIp}:${config.targetPort} " +
-                "(restart Head unit server in Android Auto settings)"
+            "No response from Self Mode server at ${config.targetIp}:${config.targetPort} " +
+                "(start Head unit server in Android Auto developer settings)"
         !detail.isNullOrBlank() -> "AAP handshake failed ($failure): $detail"
         else -> "AAP handshake failed ($failure)"
     }

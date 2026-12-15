@@ -1321,7 +1321,7 @@ private class AudioRenderer(
         const val TAG = "xcertplay-usb"
         const val MIN_OPUS_PACKET_BYTES = 4
         const val INPUT_TIMEOUT_US = 10_000L
-        const val MAX_QUEUED_PACKETS = 64
+        const val MAX_QUEUED_PACKETS = 256
         const val MIN_TRACK_BUFFER_BYTES = 16 * 1024
         const val MIN_START_BUFFER_BYTES = 4 * 1024
         const val PREBUFFER_WRITE_CHUNK_BYTES = 2 * 1024

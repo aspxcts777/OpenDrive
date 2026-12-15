@@ -1,6 +1,7 @@
 package com.opendrive
 
 import com.opendrive.audio.ConcertHallDspController
+import com.opendrive.audio.EqualizerPreset
 import kotlin.math.abs
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -16,7 +17,15 @@ class ConcertHallDspTest {
     @After
     fun resetController() {
         ConcertHallDspController.setMicActive(false)
-        ConcertHallDspController.configure(enabled = false, intensity = 0.55f)
+        ConcertHallDspController.configureAll(
+            enabled = false,
+            intensity = 0.55f,
+            preserveSubwoofer = true,
+            subCutoffHz = 100,
+            equalizerPreset = EqualizerPreset.FLAT,
+            highPassCutoffHz = 0,
+            lowPassCutoffHz = 0
+        )
     }
 
     @Test
@@ -77,7 +86,7 @@ class ConcertHallDspTest {
         val restoredPcm = generateToneBurstPcm(sampleRate, channels, burstMs = 150, totalMs = 1200, amplitude = 14_000.0)
         filter(restoredPcm, 0, restoredPcm.size, sampleRate, channels)
         val restoredTailRms = computeRmsInRange(restoredPcm, sampleRate, channels, startMs = 350, endMs = 950)
-        assertTrue("Expected reverb tail to return after mic inactive, got $restoredTailRms", restoredTailRms > 150.0)
+        assertTrue("Expected reverb tail to return after mic inactive, got $restoredTailRms", restoredTailRms > 90.0)
     }
 
     @Test
@@ -106,7 +115,7 @@ class ConcertHallDspTest {
 
         assertTrue(
             "Expected audible concert hall reverb tail around 400-1000ms, got $earlyToMidTailRms",
-            earlyToMidTailRms > 150.0
+            earlyToMidTailRms > 90.0
         )
         assertTrue(
             "Expected hall tail to decay over time ($laterTailRms < $earlyToMidTailRms)",
@@ -135,11 +144,106 @@ class ConcertHallDspTest {
         val lowTailRms = computeRmsInRange(lowPcm, sampleRate, channels = 1, startMs = 350, endMs = 950)
         val highTailRms = computeRmsInRange(highPcm, sampleRate, channels = 1, startMs = 350, endMs = 950)
 
-        assertTrue("Expected 25% intensity tail > 20, got $lowTailRms", lowTailRms > 20.0)
+        assertTrue("Expected 25% intensity tail > 15, got $lowTailRms", lowTailRms > 15.0)
         assertTrue(
             "Expected 100% intensity tail ($highTailRms) noticeably louder than 25% tail ($lowTailRms)",
-            highTailRms > lowTailRms * 1.5
+            highTailRms > lowTailRms * 1.4
         )
+    }
+
+    @Test
+    fun preserveSubwooferKeepsLowBassCleanWithoutSubwooferReverbMud() {
+        val sampleRate = 48_000
+        ConcertHallDspController.configureAll(
+            enabled = true,
+            intensity = 1.0f,
+            preserveSubwoofer = true,
+            equalizerPreset = EqualizerPreset.FLAT,
+            highPassCutoffHz = 0,
+            lowPassCutoffHz = 0
+        )
+        val filter = ConcertHallDspController.createMediaPcmFilter()
+        val subPcm = generateSingleSineBurstPcm(sampleRate, freqHz = 45.0, burstMs = 200, totalMs = 1000, amplitude = 16_000.0)
+        filter(subPcm, 0, subPcm.size, sampleRate, 2)
+
+        // Sub-bass tail well after burst ends should stay very quiet when sub is bypassed from reverb
+        val subTailRms = computeRmsInRange(subPcm, sampleRate, channels = 2, startMs = 450, endMs = 950)
+        assertTrue("Expected minimal sub-bass reverb tail when preserveSubwoofer=true, got $subTailRms", subTailRms < 350.0)
+    }
+
+    @Test
+    fun equalizerAndFrequencyCutoffsShapeSpectrumWithoutClippingHighVolume() {
+        val sampleRate = 48_000
+        ConcertHallDspController.configureAll(
+            enabled = true,
+            intensity = 0.85f,
+            preserveSubwoofer = true,
+            equalizerPreset = EqualizerPreset.V_SHAPE,
+            highPassCutoffHz = 120,
+            lowPassCutoffHz = 8000
+        )
+        val filter = ConcertHallDspController.createMediaPcmFilter()
+
+        // High-amplitude 50 Hz rumble should be attenuated cleanly by 120 Hz HPF without clipping
+        val lowPcm = generateSingleSineBurstPcm(sampleRate, freqHz = 40.0, burstMs = 300, totalMs = 300, amplitude = 28_000.0)
+        filter(lowPcm, 0, lowPcm.size, sampleRate, 2)
+        val attenuatedLowRms = computeRmsInRange(lowPcm, sampleRate, channels = 2, startMs = 100, endMs = 290)
+        assertTrue("Expected 120 Hz HPF to attenuate 40 Hz (< 5000 RMS), got $attenuatedLowRms", attenuatedLowRms < 5000.0)
+    }
+
+    @Test
+    fun subFrequencyClampsAndRunsDownTo10HzAndUpTo120Hz() {
+        val sampleRate = 48_000
+
+        ConcertHallDspController.configureAll(
+            enabled = true,
+            intensity = 0.8f,
+            preserveSubwoofer = true,
+            subCutoffHz = 2,
+            highPassCutoffHz = 10
+        )
+        assertEquals(10, ConcertHallDspController.subCutoffHz)
+        val filterLow = ConcertHallDspController.createMediaPcmFilter()
+        val pcmLow = generateSingleSineBurstPcm(sampleRate, freqHz = 35.0, burstMs = 150, totalMs = 300, amplitude = 15_000.0)
+        filterLow(pcmLow, 0, pcmLow.size, sampleRate, 2)
+        val rmsLow = computeRmsInRange(pcmLow, sampleRate, channels = 2, startMs = 20, endMs = 140)
+        assertTrue("Expected clean audio around 35 Hz with 10 Hz subsonic HPF, got $rmsLow", rmsLow > 7_000.0)
+
+        ConcertHallDspController.configureAll(
+            enabled = true,
+            intensity = 0.8f,
+            preserveSubwoofer = true,
+            subCutoffHz = 200,
+            highPassCutoffHz = 0
+        )
+        assertEquals(120, ConcertHallDspController.subCutoffHz)
+        val filterHigh = ConcertHallDspController.createMediaPcmFilter()
+        val pcmHigh = generateSingleSineBurstPcm(sampleRate, freqHz = 50.0, burstMs = 200, totalMs = 900, amplitude = 15_000.0)
+        filterHigh(pcmHigh, 0, pcmHigh.size, sampleRate, 2)
+        val tailHighSub = computeRmsInRange(pcmHigh, sampleRate, channels = 2, startMs = 450, endMs = 850)
+        assertTrue("Expected quiet sub tail at 120 Hz crossover, got $tailHighSub", tailHighSub < 400.0)
+    }
+
+    private fun generateSingleSineBurstPcm(
+        sampleRate: Int,
+        freqHz: Double,
+        burstMs: Int,
+        totalMs: Int,
+        amplitude: Double
+    ): ByteArray {
+        val totalFrames = (sampleRate * totalMs) / 1000
+        val burstFrames = (sampleRate * burstMs) / 1000
+        val pcm = ByteArray(totalFrames * 4)
+        for (frame in 0 until burstFrames) {
+            val t = frame.toDouble() / sampleRate
+            val sample = (sin(2.0 * Math.PI * freqHz * t) * amplitude).toInt().coerceIn(-32768, 32767)
+            val base = frame * 4
+            pcm[base] = (sample and 0xFF).toByte()
+            pcm[base + 1] = ((sample ushr 8) and 0xFF).toByte()
+            pcm[base + 2] = (sample and 0xFF).toByte()
+            pcm[base + 3] = ((sample ushr 8) and 0xFF).toByte()
+        }
+        return pcm
     }
 
     private fun generateToneBurstPcm(

@@ -240,9 +240,37 @@ class AndroidAutoVideoRenderer(
             decoderConfigured = true
             AppLog.i("AndroidAutoVideoRenderer: started $mime ${configuredWidth}x${configuredHeight}")
         }.onFailure { err ->
-            AppLog.e("AndroidAutoVideoRenderer: failed to configure MediaCodec", err)
+            AppLog.w("AndroidAutoVideoRenderer: primary decoder failed for $mime (${err.message}); trying software fallback")
             releaseDecoderLocked()
+            val swName = findSoftwareDecoderName(mime)
+            if (swName != null) {
+                runCatching {
+                    val swCodec = MediaCodec.createByCodecName(swName)
+                    val format = MediaFormat.createVideoFormat(mime, configuredWidth, configuredHeight).apply {
+                        csd?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                    }
+                    swCodec.configure(format, targetSurface, null, 0)
+                    swCodec.start()
+                    decoder = swCodec
+                    decoderConfigured = true
+                    AppLog.i("AndroidAutoVideoRenderer: started software fallback $swName")
+                }.onFailure { swErr ->
+                    AppLog.e("AndroidAutoVideoRenderer: software fallback $swName also failed", swErr)
+                    releaseDecoderLocked()
+                }
+            }
         }
+    }
+
+    private fun findSoftwareDecoderName(mime: String): String? {
+        val list = runCatching { android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS) }.getOrNull()
+            ?: return null
+        return list.codecInfos.firstOrNull { info ->
+            !info.isEncoder &&
+                info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                (info.name.startsWith("c2.android.", ignoreCase = true) ||
+                    info.name.startsWith("OMX.google.", ignoreCase = true))
+        }?.name
     }
 
     private fun releaseDecoderLocked() {

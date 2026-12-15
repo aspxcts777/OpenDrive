@@ -6,6 +6,7 @@ import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.androidauto.AndroidAutoVideoCodec
+import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayAdapterConfig
 import com.opendrive.carplay.CarPlayHotspotMode
 import com.opendrive.carplay.CarPlayMfiMode
@@ -14,8 +15,15 @@ import com.opendrive.carplay.CarPlayTransportMode
 
 data class OpenDriveSettings(
     val autoConnectUsb: Boolean = true,
+    val autoEnablePrerequisites: Boolean = true,
+    val autoOpenPreviousDevice: Boolean = true,
     val concertHallEnabled: Boolean = false,
     val concertHallIntensity: Float = 0.55f,
+    val concertHallPreserveSubwoofer: Boolean = true,
+    val concertHallSubCutoffHz: Int = 100,
+    val equalizerPreset: EqualizerPreset = EqualizerPreset.FLAT,
+    val dspHighPassHz: Int = 0,
+    val dspLowPassHz: Int = 0,
     // Vehicle / OEM branding
     val oemName: String = "OpenDrive",
     val oemModel: String = "OpenDrive Receiver",
@@ -41,7 +49,7 @@ data class OpenDriveSettings(
     val aaServerIp: String = "127.0.0.1",
     val aaServerPort: Int = 5277,
     val aaResolution: AndroidAutoResolution = AndroidAutoResolution.AUTO,
-    val aaDensityDpi: Int = 160,
+    val aaDensityDpi: Int = 0,
     val aaFps: Int = 60,
     val aaCodec: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264,
     val aaMicEnabled: Boolean = true,
@@ -137,8 +145,15 @@ class OpenDriveSettingsStore(context: Context) {
         val defaults = OpenDriveSettings()
         return OpenDriveSettings(
             autoConnectUsb = prefs.getBoolean("auto_connect_usb", defaults.autoConnectUsb),
+            autoEnablePrerequisites = prefs.getBoolean("auto_enable_prereqs", defaults.autoEnablePrerequisites),
+            autoOpenPreviousDevice = prefs.getBoolean("auto_open_prev_device", defaults.autoOpenPreviousDevice),
             concertHallEnabled = prefs.getBoolean("concert_hall_enabled", defaults.concertHallEnabled),
             concertHallIntensity = prefs.getFloat("concert_hall_intensity", defaults.concertHallIntensity).coerceIn(0f, 1f),
+            concertHallPreserveSubwoofer = prefs.getBoolean("concert_hall_preserve_sub", defaults.concertHallPreserveSubwoofer),
+            concertHallSubCutoffHz = prefs.getInt("concert_hall_sub_hz", defaults.concertHallSubCutoffHz).coerceIn(10, 120),
+            equalizerPreset = enumOrDefault(prefs.getString("eq_preset", null), defaults.equalizerPreset),
+            dspHighPassHz = prefs.getInt("dsp_hpf_hz", defaults.dspHighPassHz).coerceAtLeast(0),
+            dspLowPassHz = prefs.getInt("dsp_lpf_hz", defaults.dspLowPassHz).coerceAtLeast(0),
             oemName = prefs.getString("oem_name", defaults.oemName) ?: defaults.oemName,
             oemModel = prefs.getString("oem_model", defaults.oemModel) ?: defaults.oemModel,
             oemIconPath = prefs.getString("oem_icon_path", "").orEmpty(),
@@ -187,8 +202,15 @@ class OpenDriveSettingsStore(context: Context) {
     fun save(settings: OpenDriveSettings) {
         prefs.edit()
             .putBoolean("auto_connect_usb", settings.autoConnectUsb)
+            .putBoolean("auto_enable_prereqs", settings.autoEnablePrerequisites)
+            .putBoolean("auto_open_prev_device", settings.autoOpenPreviousDevice)
             .putBoolean("concert_hall_enabled", settings.concertHallEnabled)
             .putFloat("concert_hall_intensity", settings.concertHallIntensity.coerceIn(0f, 1f))
+            .putBoolean("concert_hall_preserve_sub", settings.concertHallPreserveSubwoofer)
+            .putInt("concert_hall_sub_hz", settings.concertHallSubCutoffHz.coerceIn(10, 120))
+            .putString("eq_preset", settings.equalizerPreset.name)
+            .putInt("dsp_hpf_hz", settings.dspHighPassHz)
+            .putInt("dsp_lpf_hz", settings.dspLowPassHz)
             .putString("oem_name", settings.oemName)
             .putString("oem_model", settings.oemModel)
             .putString("oem_icon_path", settings.oemIconPath)
@@ -247,6 +269,45 @@ class OpenDriveSettingsStore(context: Context) {
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T =
         enumValues<T>().firstOrNull { it.name == raw } ?: fallback
+
+    fun recordRememberedConnection(
+        modeName: String,
+        transportName: String,
+        btAddress: String? = null,
+        usbSignature: String? = null
+    ) {
+        val editor = prefs.edit()
+            .putString("last_conn_mode", modeName)
+            .putString("last_conn_transport", transportName)
+        if (!btAddress.isNullOrBlank()) {
+            val normalized = btAddress.uppercase()
+            editor.putString("last_bt_address", normalized)
+            editor.putString("bt_mode_$normalized", "$modeName|$transportName")
+        }
+        if (!usbSignature.isNullOrBlank()) {
+            editor.putString("last_usb_sig", usbSignature)
+        }
+        editor.apply()
+    }
+
+    fun getRememberedBtConnection(btAddress: String): Pair<String, String>? {
+        val normalized = btAddress.uppercase()
+        val stored = prefs.getString("bt_mode_$normalized", null)
+        if (!stored.isNullOrBlank() && stored.contains('|')) {
+            val parts = stored.split('|', limit = 2)
+            return parts[0] to parts[1]
+        }
+        return null
+    }
+
+    fun getLastBtAddress(): String = prefs.getString("last_bt_address", "").orEmpty()
+
+    fun getLastRememberedConnection(): Triple<String, String, String>? {
+        val mode = prefs.getString("last_conn_mode", null) ?: return null
+        val transport = prefs.getString("last_conn_transport", null) ?: return null
+        val usbSig = prefs.getString("last_usb_sig", "").orEmpty()
+        return Triple(mode, transport, usbSig)
+    }
 
     private companion object {
         const val PREFS = "opendrive_settings"

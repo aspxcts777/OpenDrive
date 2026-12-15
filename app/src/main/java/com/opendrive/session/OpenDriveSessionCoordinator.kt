@@ -10,19 +10,26 @@ import android.net.VpnService
 import android.view.MotionEvent
 import android.view.Surface
 import androidx.core.content.FileProvider
+import com.opendrive.BuildConfig
+import com.opendrive.MainActivity
 import com.opendrive.androidauto.AndroidAutoAdapterState
 import com.opendrive.androidauto.AndroidAutoCoreStage
 import com.opendrive.androidauto.AndroidAutoKeyStore
 import com.opendrive.androidauto.AndroidAutoSessionAdapter
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.audio.ConcertHallDspController
+import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayAdapterState
 import com.opendrive.carplay.CarPlayCoreStage
 import com.opendrive.carplay.CarPlayMfiMode
 import com.opendrive.carplay.CarPlaySessionAdapter
 import com.opendrive.carplay.CarPlayTransportMode
 import com.opendrive.nativebridge.NativeEngine
+import com.opendrive.system.SystemPrerequisitesInspector
+import com.opendrive.system.SystemPrerequisitesStatus
 import com.opendrive.ui.projection.ProjectionMode
+import com.opendrive.update.GitHubUpdateChecker
+import com.opendrive.update.GitHubUpdateState
 import com.opendrive.usb.DetectedUsbDevice
 import com.opendrive.usb.DetectedUsbRole
 import com.opendrive.usb.UsbManager
@@ -63,6 +70,10 @@ data class OpenDriveUiState(
     val detectedScreenWidth: Int = 1920,
     val detectedScreenHeight: Int = 1080,
     val pendingCarPlayVpnRequest: Int = 0,
+    val activeCarPlayTransport: CarPlayTransportMode? = null,
+    val activeAaTransport: AndroidAutoTransportMode? = null,
+    val prerequisites: SystemPrerequisitesStatus = SystemPrerequisitesStatus(),
+    val updateState: GitHubUpdateState = GitHubUpdateState.Idle,
     val oemIconBitmap: Bitmap? = null,
     val settings: OpenDriveSettings = OpenDriveSettings()
 )
@@ -138,9 +149,14 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             "0.1.0"
         }
         val loadedSettings = autoImportCredentials(settingsStore.load())
-        ConcertHallDspController.configure(
+        ConcertHallDspController.configureAll(
             enabled = loadedSettings.concertHallEnabled,
-            intensity = loadedSettings.concertHallIntensity
+            intensity = loadedSettings.concertHallIntensity,
+            preserveSubwoofer = loadedSettings.concertHallPreserveSubwoofer,
+            subCutoffHz = loadedSettings.concertHallSubCutoffHz,
+            equalizerPreset = loadedSettings.equalizerPreset,
+            highPassCutoffHz = loadedSettings.dspHighPassHz,
+            lowPassCutoffHz = loadedSettings.dspLowPassHz
         )
         val (screenW, screenH) = carPlayAdapter.detectNativeDisplaySize()
         val loadedOemIcon = loadOemBitmap(loadedSettings.oemIconPath)
@@ -156,6 +172,7 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         }
         refreshHardwareInventory()
         refreshTelemetry()
+        checkForUpdates(manual = false)
 
         scope.launch {
             carPlayAdapter.state.collect { cp ->
@@ -165,6 +182,9 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                         ?.device?.deviceId
                 } else if (!cp.running && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
                     activeSessionUsbDeviceId = null
+                }
+                if (cp.streaming && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
+                    rememberActiveSession(ProjectionMode.CARPLAY, cp.peerName)
                 }
                 _uiState.update { cur ->
                     val active = cur.activeMode == ProjectionMode.CARPLAY
@@ -188,6 +208,9 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 } else if (!aa.running && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
                     activeSessionUsbDeviceId = null
                 }
+                if (aa.streaming && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
+                    rememberActiveSession(ProjectionMode.ANDROID_AUTO, aa.detail)
+                }
                 _uiState.update { cur ->
                     val active = cur.activeMode == ProjectionMode.ANDROID_AUTO
                     cur.copy(
@@ -204,21 +227,83 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
 
     fun updateSettings(updated: OpenDriveSettings) {
         val sanitized = updated.copy(concertHallIntensity = updated.concertHallIntensity.coerceIn(0f, 1f))
-        ConcertHallDspController.configure(sanitized.concertHallEnabled, sanitized.concertHallIntensity)
+        ConcertHallDspController.configureAll(
+            enabled = sanitized.concertHallEnabled,
+            intensity = sanitized.concertHallIntensity,
+            preserveSubwoofer = sanitized.concertHallPreserveSubwoofer,
+            subCutoffHz = sanitized.concertHallSubCutoffHz,
+            equalizerPreset = sanitized.equalizerPreset,
+            highPassCutoffHz = sanitized.dspHighPassHz,
+            lowPassCutoffHz = sanitized.dspLowPassHz
+        )
         settingsStore.save(sanitized)
         _uiState.update { it.copy(settings = sanitized) }
     }
 
     fun updateConcertHall(enabled: Boolean, intensity: Float) {
         val clamped = intensity.coerceIn(0f, 1f)
-        ConcertHallDspController.configure(enabled, clamped)
-        val updated = _uiState.value.settings.copy(
+        val cur = _uiState.value.settings
+        ConcertHallDspController.configureAll(
+            enabled = enabled,
+            intensity = clamped,
+            preserveSubwoofer = cur.concertHallPreserveSubwoofer,
+            subCutoffHz = cur.concertHallSubCutoffHz,
+            equalizerPreset = cur.equalizerPreset,
+            highPassCutoffHz = cur.dspHighPassHz,
+            lowPassCutoffHz = cur.dspLowPassHz
+        )
+        val updated = cur.copy(
             concertHallEnabled = enabled,
             concertHallIntensity = clamped
         )
         settingsStore.save(updated)
         _uiState.update { it.copy(settings = updated) }
     }
+
+    fun updateAudioDsp(
+        preserveSubwoofer: Boolean = _uiState.value.settings.concertHallPreserveSubwoofer,
+        subCutoffHz: Int = _uiState.value.settings.concertHallSubCutoffHz,
+        equalizerPreset: EqualizerPreset = _uiState.value.settings.equalizerPreset,
+        highPassHz: Int = _uiState.value.settings.dspHighPassHz,
+        lowPassHz: Int = _uiState.value.settings.dspLowPassHz
+    ) {
+        val clampedSubHz = subCutoffHz.coerceIn(10, 120)
+        val cur = _uiState.value.settings
+        ConcertHallDspController.configureAll(
+            enabled = cur.concertHallEnabled,
+            intensity = cur.concertHallIntensity,
+            preserveSubwoofer = preserveSubwoofer,
+            subCutoffHz = clampedSubHz,
+            equalizerPreset = equalizerPreset,
+            highPassCutoffHz = highPassHz,
+            lowPassCutoffHz = lowPassHz
+        )
+        val updated = cur.copy(
+            concertHallPreserveSubwoofer = preserveSubwoofer,
+            concertHallSubCutoffHz = clampedSubHz,
+            equalizerPreset = equalizerPreset,
+            dspHighPassHz = highPassHz,
+            dspLowPassHz = lowPassHz
+        )
+        settingsStore.save(updated)
+        _uiState.update { it.copy(settings = updated) }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        scope.launch {
+            if (manual) {
+                _uiState.update { it.copy(updateState = GitHubUpdateState.Checking) }
+            }
+            val result = GitHubUpdateChecker.checkForUpdates(BuildConfig.VERSION_NAME)
+            if (manual || result is GitHubUpdateState.UpdateAvailable) {
+                _uiState.update { it.copy(updateState = result) }
+            }
+        }
+    }
+
+    fun getActiveCarPlayTransport(): CarPlayTransportMode? = activeCarPlayTransport
+
+    fun getActiveAaTransport(): AndroidAutoTransportMode? = activeAaTransport
 
     fun launchHeadunitHomeScreen() {
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
@@ -389,11 +474,13 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         val usb = usbManager.listDevices()
         val bt = bluetoothManager.bondedDevices()
         val wifi = wifiDirectManager.inspectCapabilities()
+        val prereqs = SystemPrerequisitesInspector.inspect(appContext, usb)
         _uiState.update {
             it.copy(
                 usbDevices = usb,
                 bondedPhones = bt,
-                wifiCapabilities = wifi
+                wifiCapabilities = wifi,
+                prerequisites = prereqs
             )
         }
     }
@@ -436,7 +523,9 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         _uiState.update {
             it.copy(
                 activeMode = ProjectionMode.CARPLAY,
-                activeTransportLabel = if (transport == CarPlayTransportMode.WIRELESS) "Wireless" else "Wired USB",
+                activeCarPlayTransport = transport,
+                activeAaTransport = null,
+                activeTransportLabel = transport.displayLabel,
                 connectionStatus = "Starting Apple CarPlay...",
                 detailText = "Credentials: .p7b + .pk8",
                 isStreaming = false,
@@ -447,7 +536,7 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             androidAutoAdapter.awaitStopped(1_500L)
         }
         if (result.isSuccess) {
-            OpenDriveService.start(appContext, "Apple CarPlay (${transport.name})")
+            OpenDriveService.start(appContext, "Apple CarPlay (${transport.displayLabel})")
         } else {
             val msg = result.exceptionOrNull()?.message ?: "Failed to start Apple CarPlay"
             _uiState.update {
@@ -486,14 +575,12 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 NativeEngine.startConnection()
             }
         }
-        val label = when (transport) {
-            AndroidAutoTransportMode.WIRED_USB -> "Wired USB"
-            AndroidAutoTransportMode.WIRELESS_NATIVE -> "Wireless Native"
-            AndroidAutoTransportMode.HEADUNIT_SERVER_TCP -> "Headunit TCP"
-        }
+        val label = transport.displayLabel
         _uiState.update {
             it.copy(
                 activeMode = ProjectionMode.ANDROID_AUTO,
+                activeAaTransport = transport,
+                activeCarPlayTransport = null,
                 activeTransportLabel = label,
                 connectionStatus = "Starting Android Auto...",
                 detailText = label,
@@ -534,6 +621,8 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         _uiState.update {
             it.copy(
                 activeMode = null,
+                activeCarPlayTransport = null,
+                activeAaTransport = null,
                 activeTransportLabel = "",
                 connectionStatus = "Disconnected",
                 detailText = "Connect an iPhone or Android device via USB or start Wireless mode.",
@@ -704,6 +793,107 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     }
 
     fun getPendingWiredUsbDevice(): UsbDevice? = activeWiredUsbDevice
+
+    fun handleBluetoothDeviceConnected(launchContext: Context, btAddress: String) {
+        if (!_uiState.value.settings.autoOpenPreviousDevice) return
+        if (_uiState.value.activeMode != null) return
+        val remembered = settingsStore.getRememberedBtConnection(btAddress) ?: return
+        val (modeName, transportName) = remembered
+        when (modeName) {
+            ProjectionMode.CARPLAY.name -> {
+                if (!_uiState.value.settings.hasCarPlayAuthConfigured()) return
+                val mode = CarPlayTransportMode.entries.firstOrNull { it.name == transportName }
+                    ?: CarPlayTransportMode.WIRELESS
+                if (mode == CarPlayTransportMode.WIRELESS) {
+                    bringMainActivityToFront(launchContext)
+                    startCarPlay(CarPlayTransportMode.WIRELESS)
+                }
+            }
+            ProjectionMode.ANDROID_AUTO.name -> {
+                val mode = AndroidAutoTransportMode.entries.firstOrNull { it.name == transportName }
+                    ?: AndroidAutoTransportMode.WIRELESS_NATIVE
+                if (mode == AndroidAutoTransportMode.WIRELESS_NATIVE) {
+                    bringMainActivityToFront(launchContext)
+                    startAndroidAuto(AndroidAutoTransportMode.WIRELESS_NATIVE)
+                }
+            }
+        }
+    }
+
+    fun tryAutoOpenRememberedDeviceOnLaunch(context: Context) {
+        if (!_uiState.value.settings.autoOpenPreviousDevice) return
+        if (_uiState.value.activeMode != null) return
+
+        // 1. Check already-attached & permitted USB devices matching remembered signature or autoConnectUsb
+        val usbList = usbManager.listDevices()
+        val lastConn = settingsStore.getLastRememberedConnection()
+        val lastUsbSig = lastConn?.third.orEmpty()
+        val permittedUsb = usbList.filter {
+            it.hasPermission && (it.role == DetectedUsbRole.APPLE_IPHONE || it.role == DetectedUsbRole.ANDROID_PHONE)
+        }
+        val matchingUsb = permittedUsb.firstOrNull { usbSignature(it.device) == lastUsbSig }
+            ?: if (_uiState.value.settings.autoConnectUsb) permittedUsb.firstOrNull() else null
+        if (matchingUsb != null) {
+            handlePermittedUsbDevice(matchingUsb.device, matchingUsb.role)
+            return
+        }
+
+        // 2. Check currently connected Bluetooth A2DP / Headset phones matching remembered device
+        bluetoothManager.queryConnectedBondedAddresses { connectedAddrs ->
+            if (connectedAddrs.isEmpty() || _uiState.value.activeMode != null) return@queryConnectedBondedAddresses
+            for (addr in connectedAddrs) {
+                val remembered = settingsStore.getRememberedBtConnection(addr) ?: continue
+                handleBluetoothDeviceConnected(context, addr)
+                break
+            }
+        }
+    }
+
+    private fun rememberActiveSession(mode: ProjectionMode, peerName: String?) {
+        val bonded = _uiState.value.bondedPhones
+        val usbSig = activeWiredUsbDevice?.let(::usbSignature)
+        val matchedBt = when (mode) {
+            ProjectionMode.CARPLAY -> {
+                if (activeCarPlayTransport == CarPlayTransportMode.WIRELESS) {
+                    bonded.firstOrNull { !peerName.isNullOrBlank() && it.name.contains(peerName, ignoreCase = true) }?.address
+                        ?: settingsStore.getLastBtAddress().takeIf { it.isNotBlank() }
+                        ?: bonded.singleOrNull()?.address
+                } else {
+                    null
+                }
+            }
+            ProjectionMode.ANDROID_AUTO -> {
+                if (activeAaTransport == AndroidAutoTransportMode.WIRELESS_NATIVE) {
+                    _uiState.value.settings.aaTargetBluetoothMac.trim().takeIf { it.isNotBlank() }
+                        ?: bonded.firstOrNull { !peerName.isNullOrBlank() && it.name.contains(peerName, ignoreCase = true) }?.address
+                        ?: settingsStore.getLastBtAddress().takeIf { it.isNotBlank() }
+                        ?: bonded.singleOrNull()?.address
+                } else {
+                    null
+                }
+            }
+        }
+        val transportName = when (mode) {
+            ProjectionMode.CARPLAY -> (activeCarPlayTransport ?: _uiState.value.settings.carPlayTransport).name
+            ProjectionMode.ANDROID_AUTO -> (activeAaTransport ?: _uiState.value.settings.aaTransport).name
+        }
+        settingsStore.recordRememberedConnection(
+            modeName = mode.name,
+            transportName = transportName,
+            btAddress = matchedBt,
+            usbSignature = usbSig
+        )
+    }
+
+    private fun usbSignature(device: UsbDevice): String =
+        "${device.vendorId}:${device.productId}:${device.productName.orEmpty()}"
+
+    private fun bringMainActivityToFront(context: Context) {
+        val intent = Intent(context.applicationContext, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        runCatching { context.applicationContext.startActivity(intent) }
+    }
 
     private fun refreshTelemetry() {
         val snapshot = synchronized(nativeEngineLock) {

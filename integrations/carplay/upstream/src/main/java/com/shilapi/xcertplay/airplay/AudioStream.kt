@@ -77,6 +77,7 @@ class AudioStream(
     }
 
     private fun runData(socket: DatagramSocket, listener: Listener) {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
         val buffer = ByteArray(DATAGRAM_BYTES)
         while (!closed.get()) {
             val packet = DatagramPacket(buffer, buffer.size)
@@ -164,6 +165,7 @@ class AudioStream(
     private fun bindAnyPort(): DatagramSocket {
         val socket = DatagramSocket(null)
         socket.reuseAddress = true
+        runCatching { socket.receiveBufferSize = 256 * 1024 }
         socket.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
         return socket
     }

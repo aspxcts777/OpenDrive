@@ -57,6 +57,8 @@ class AndroidAutoSessionAdapter(
     @Volatile private var attachedSurfaceWidth: Int = 0
     @Volatile private var attachedSurfaceHeight: Int = 0
     private var activeConfig: AndroidAutoAdapterConfig = AndroidAutoAdapterConfig()
+    @Volatile private var resolvedWidth: Int = 1280
+    @Volatile private var resolvedHeight: Int = 720
     private val lastAoaSwitchAtMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
     fun start(config: AndroidAutoAdapterConfig, usbDevice: UsbDevice? = null): Result<Unit> {
@@ -77,6 +79,8 @@ class AndroidAutoSessionAdapter(
             oldRunner?.close()
             oldWireless?.close()
             val resolved = resolveDisplayConfig(config)
+            resolvedWidth = resolved.width
+            resolvedHeight = resolved.height
             _state.update {
                 it.copy(
                     videoWidth = resolved.width,
@@ -308,7 +312,7 @@ class AndroidAutoSessionAdapter(
             running = true,
             streaming = false,
             stageCode = AndroidAutoCoreStage.WAITING_FOR_TRANSPORT,
-            statusText = "Connecting to Headunit Server",
+            statusText = "Connecting to Self Mode",
             detail = "${config.targetIp}:${config.targetPort}",
             errorMessage = null
         )
@@ -320,7 +324,7 @@ class AndroidAutoSessionAdapter(
                         running = false,
                         streaming = false,
                         stageCode = AndroidAutoCoreStage.FAILED,
-                        statusText = "Headunit Server Connection Failed",
+                        statusText = "Self Mode Connection Failed",
                         detail = "${config.targetIp}:${config.targetPort}",
                         errorMessage = "Could not connect to ${config.targetIp}:${config.targetPort}"
                     )
@@ -403,6 +407,8 @@ class AndroidAutoSessionAdapter(
 
     private fun launchRunner(generation: Int, connection: ProjectionConnection, config: AndroidAutoAdapterConfig) {
         val resolved = resolveDisplayConfig(config)
+        resolvedWidth = resolved.width
+        resolvedHeight = resolved.height
         _state.update { it.copy(videoWidth = resolved.width, videoHeight = resolved.height) }
         val runner = AndroidAutoProtocolRunner(
             context = appContext,
@@ -497,8 +503,8 @@ class AndroidAutoSessionAdapter(
                 stageCode = stageCode,
                 statusText = statusText,
                 detail = detail,
-                videoWidth = if (keepVideoSize && cur.videoWidth > 0) cur.videoWidth else activeConfig.resolution.width,
-                videoHeight = if (keepVideoSize && cur.videoHeight > 0) cur.videoHeight else activeConfig.resolution.height,
+                videoWidth = if (keepVideoSize && cur.videoWidth > 0) cur.videoWidth else resolvedWidth,
+                videoHeight = if (keepVideoSize && cur.videoHeight > 0) cur.videoHeight else resolvedHeight,
                 errorMessage = errorMessage
             )
         }

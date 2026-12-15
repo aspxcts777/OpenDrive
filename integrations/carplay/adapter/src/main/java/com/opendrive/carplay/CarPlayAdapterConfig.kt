@@ -1,8 +1,8 @@
 package com.opendrive.carplay
 
-enum class CarPlayTransportMode {
-    WIRED,
-    WIRELESS
+enum class CarPlayTransportMode(val displayLabel: String) {
+    WIRED("Wired USB"),
+    WIRELESS("Wireless")
 }
 
 enum class CarPlayMfiMode {
@@ -12,10 +12,10 @@ enum class CarPlayMfiMode {
     LINUX_I2C
 }
 
-enum class CarPlayHotspotMode {
-    WIFI_P2P,
-    LOCAL_ONLY_HOTSPOT,
-    MANUAL
+enum class CarPlayHotspotMode(val displayLabel: String) {
+    WIFI_P2P("Wi-Fi P2P"),
+    LOCAL_ONLY_HOTSPOT("Local Hotspot"),
+    MANUAL("Manual")
 }
 
 enum class CarPlayResolutionPreset(

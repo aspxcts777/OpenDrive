@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager as AndroidBluetoothManager
+import android.bluetooth.BluetoothProfile
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -50,5 +51,44 @@ class BluetoothManager(context: Context) {
                 )
             }.sortedBy { it.name.lowercase() }
         }.getOrDefault(emptyList())
+    }
+
+    @SuppressLint("MissingPermission")
+    fun queryConnectedBondedAddresses(onResult: (List<String>) -> Unit) {
+        val adapter: BluetoothAdapter = systemBt?.adapter ?: run {
+            onResult(emptyList())
+            return
+        }
+        if (!adapter.isEnabled || !hasConnectPermission()) {
+            onResult(emptyList())
+            return
+        }
+        val a2dpState = runCatching { adapter.getProfileConnectionState(BluetoothProfile.A2DP) }
+            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
+        val headsetState = runCatching { adapter.getProfileConnectionState(BluetoothProfile.HEADSET) }
+            .getOrDefault(BluetoothProfile.STATE_DISCONNECTED)
+        if (a2dpState != BluetoothProfile.STATE_CONNECTED && headsetState != BluetoothProfile.STATE_CONNECTED) {
+            onResult(emptyList())
+            return
+        }
+        val profileToCheck = if (a2dpState == BluetoothProfile.STATE_CONNECTED) {
+            BluetoothProfile.A2DP
+        } else {
+            BluetoothProfile.HEADSET
+        }
+        val ok = runCatching {
+            adapter.getProfileProxy(appContext, object : BluetoothProfile.ServiceListener {
+                override fun onServiceConnected(profile: Int, proxy: BluetoothProfile) {
+                    val addrs = runCatching {
+                        proxy.connectedDevices.orEmpty().mapNotNull { it.address?.uppercase() }
+                    }.getOrDefault(emptyList())
+                    runCatching { adapter.closeProfileProxy(profile, proxy) }
+                    onResult(addrs)
+                }
+
+                override fun onServiceDisconnected(profile: Int) {}
+            }, profileToCheck)
+        }.getOrDefault(false)
+        if (!ok) onResult(emptyList())
     }
 }

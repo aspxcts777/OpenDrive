@@ -1,6 +1,7 @@
 package com.opendrive.ui.settings
 
 import android.graphics.Bitmap
+import android.os.Build
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -23,7 +24,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.OutlinedButton
@@ -33,7 +33,6 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import kotlin.math.roundToInt
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -48,18 +47,24 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.opendrive.BuildConfig
 import com.opendrive.R
 import com.opendrive.androidauto.AndroidAutoDisplayResolver
 import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
 import com.opendrive.androidauto.AndroidAutoVideoCodec
+import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayHotspotMode
 import com.opendrive.carplay.CarPlayResolutionPreset
 import com.opendrive.carplay.CarPlayTransportMode
 import com.opendrive.session.OpenDriveSettings
+import com.opendrive.system.SystemPrerequisitesStatus
+import com.opendrive.update.GitHubUpdateState
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -67,9 +72,12 @@ fun SettingsScreen(
     settings: OpenDriveSettings,
     sessionActive: Boolean,
     rustTelemetry: String,
+    rustEngineVersion: String = "0.1.0",
     detectedScreenWidth: Int,
     detectedScreenHeight: Int,
     oemIconBitmap: Bitmap?,
+    prerequisites: SystemPrerequisitesStatus = SystemPrerequisitesStatus(),
+    updateState: GitHubUpdateState = GitHubUpdateState.Idle,
     errorMessage: String? = null,
     statusBanner: String? = null,
     onSave: (OpenDriveSettings) -> Unit,
@@ -84,6 +92,21 @@ fun SettingsScreen(
     onPickAaKey: () -> Unit,
     onScanAaFolder: () -> Unit,
     onConcertHallChanged: (enabled: Boolean, intensity: Float) -> Unit = { _, _ -> },
+    onAudioDspChanged: (
+        preserveSubwoofer: Boolean,
+        subCutoffHz: Int,
+        equalizerPreset: EqualizerPreset,
+        highPassHz: Int,
+        lowPassHz: Int
+    ) -> Unit = { _, _, _, _, _ -> },
+    onRequestMissingPermissions: () -> Unit = {},
+    onEnableBluetooth: () -> Unit = {},
+    onEnableWifi: () -> Unit = {},
+    onEnableLocation: () -> Unit = {},
+    onPrepareCarPlayVpn: () -> Unit = {},
+    onOpenAppSettings: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
     onBack: () -> Unit
 ) {
     var draft by remember { mutableStateOf(settings) }
@@ -98,7 +121,12 @@ fun SettingsScreen(
         settings.aaClientCertUri,
         settings.aaClientKeyUri,
         settings.concertHallEnabled,
-        settings.concertHallIntensity
+        settings.concertHallIntensity,
+        settings.concertHallPreserveSubwoofer,
+        settings.concertHallSubCutoffHz,
+        settings.equalizerPreset,
+        settings.dspHighPassHz,
+        settings.dspLowPassHz
     ) {
         draft = draft.copy(
             oemIconPath = settings.oemIconPath,
@@ -107,7 +135,12 @@ fun SettingsScreen(
             aaClientCertUri = settings.aaClientCertUri,
             aaClientKeyUri = settings.aaClientKeyUri,
             concertHallEnabled = settings.concertHallEnabled,
-            concertHallIntensity = settings.concertHallIntensity
+            concertHallIntensity = settings.concertHallIntensity,
+            concertHallPreserveSubwoofer = settings.concertHallPreserveSubwoofer,
+            concertHallSubCutoffHz = settings.concertHallSubCutoffHz,
+            equalizerPreset = settings.equalizerPreset,
+            dspHighPassHz = settings.dspHighPassHz,
+            dspLowPassHz = settings.dspLowPassHz
         )
     }
 
@@ -194,39 +227,141 @@ fun SettingsScreen(
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // General + Rust Telemetry
-            SettingsSection(title = "General & Rust Core") {
+            // 1. General & Automation
+            SettingsSection(title = "General & Automation") {
                 ToggleRow(
                     label = "Auto-connect on USB attach",
                     checked = draft.autoConnectUsb,
                     onCheckedChange = { draft = draft.copy(autoConnectUsb = it) }
                 )
+                ToggleRow(
+                    label = "Auto-open when previously connected phone connects",
+                    checked = draft.autoOpenPreviousDevice,
+                    onCheckedChange = { draft = draft.copy(autoOpenPreviousDevice = it) }
+                )
+                ToggleRow(
+                    label = "Auto-enable Wi-Fi / Bluetooth / Permissions before wireless connect",
+                    checked = draft.autoEnablePrerequisites,
+                    onCheckedChange = { draft = draft.copy(autoEnablePrerequisites = it) }
+                )
+                if (rustTelemetry.isNotBlank()) {
+                    Text(
+                        text = "Rust Core Telemetry: $rustTelemetry",
+                        color = Color(0xFF94A3B8),
+                        fontSize = 12.sp
+                    )
+                }
+            }
+
+            // 2. Permissions & System Readiness Check
+            SettingsSection(title = "Permissions & System Readiness") {
+                PrereqRow(
+                    label = "Runtime Permissions (Bluetooth, Nearby Wi-Fi, Mic, Location)",
+                    ready = prerequisites.missingPermissions.isEmpty(),
+                    detail = if (prerequisites.missingPermissions.isEmpty()) {
+                        "All granted"
+                    } else {
+                        "${prerequisites.missingPermissions.size} permission(s) missing"
+                    }
+                )
+                PrereqRow(
+                    label = "Bluetooth Radio",
+                    ready = !prerequisites.bluetoothSupported || prerequisites.bluetoothEnabled,
+                    detail = when {
+                        !prerequisites.bluetoothSupported -> "No Bluetooth adapter"
+                        prerequisites.bluetoothEnabled -> "On"
+                        else -> "Off (needed for wireless CarPlay/AA)"
+                    }
+                )
+                PrereqRow(
+                    label = "Wi-Fi Radio",
+                    ready = !prerequisites.wifiSupported || prerequisites.wifiEnabled,
+                    detail = when {
+                        !prerequisites.wifiSupported -> "No Wi-Fi adapter"
+                        prerequisites.wifiEnabled -> if (prerequisites.p2pSupported) "On (Wi-Fi Direct ready)" else "On (Hotspot fallback)"
+                        else -> "Off (needed for wireless projection)"
+                    }
+                )
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    PrereqRow(
+                        label = "System Location Services (Android <= 12 Wi-Fi Direct)",
+                        ready = prerequisites.locationServicesEnabled,
+                        detail = if (prerequisites.locationServicesEnabled) "On" else "Off (required by OS for Wi-Fi P2P)"
+                    )
+                }
+                PrereqRow(
+                    label = "Wired CarPlay VPN Tunnel Consent",
+                    ready = prerequisites.carPlayVpnPrepared,
+                    detail = if (prerequisites.carPlayVpnPrepared) "Authorized" else "Needs approval for USB NCM"
+                )
+                if (prerequisites.unpermittedUsbCount > 0) {
+                    PrereqRow(
+                        label = "Attached USB Devices",
+                        ready = false,
+                        detail = "${prerequisites.unpermittedUsbCount} device(s) waiting for USB permission on Home"
+                    )
+                }
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (prerequisites.missingPermissions.isNotEmpty()) {
+                        Button(
+                            onClick = onRequestMissingPermissions,
+                            colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
+                        ) {
+                            Text("Grant Permissions", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                    if (prerequisites.bluetoothSupported && !prerequisites.bluetoothEnabled) {
+                        OutlinedButton(onClick = onEnableBluetooth) {
+                            Text("Turn On Bluetooth", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                    if (prerequisites.wifiSupported && !prerequisites.wifiEnabled) {
+                        OutlinedButton(onClick = onEnableWifi) {
+                            Text("Turn On Wi-Fi", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU && !prerequisites.locationServicesEnabled) {
+                        OutlinedButton(onClick = onEnableLocation) {
+                            Text("Turn On Location", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                    if (!prerequisites.carPlayVpnPrepared) {
+                        OutlinedButton(onClick = onPrepareCarPlayVpn) {
+                            Text("Approve CarPlay VPN", fontSize = 12.sp, color = Color.White)
+                        }
+                    }
+                    OutlinedButton(onClick = onOpenAppSettings) {
+                        Text("Android App Permissions", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                    }
+                }
+            }
+
+            // 3. Audio DSP, Concert Hall, Equalizer & Frequency Cutoffs
+            SettingsSection(title = "Audio DSP, Equalizer & Cutoffs") {
+                val pct = (draft.concertHallIntensity * 100).roundToInt()
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val pct = (draft.concertHallIntensity * 100).roundToInt()
-                    Button(
-                        onClick = {
-                            val nextEnabled = !draft.concertHallEnabled
-                            draft = draft.copy(concertHallEnabled = nextEnabled)
-                            onConcertHallChanged(nextEnabled, draft.concertHallIntensity)
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (draft.concertHallEnabled) Color(0xFF8B5CF6) else Color(0xFF1E293B),
-                            contentColor = Color.White
-                        )
-                    ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = if (draft.concertHallEnabled) {
-                                "Concert Hall Effect: On ($pct%)"
+                                "Concert Hall Effect · On ($pct%)"
                             } else {
-                                "Concert Hall Effect: Off"
+                                "Concert Hall Effect · Off"
                             },
-                            fontSize = 13.sp,
+                            color = if (draft.concertHallEnabled) Color(0xFFC4B5FD) else Color(0xFFE2E8F0),
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Smoothed spatial reverb for CarPlay & Android Auto music",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp
                         )
                     }
                     Switch(
@@ -250,16 +385,145 @@ fun SettingsScreen(
                         inactiveTrackColor = Color(0xFF1E293B)
                     )
                 )
-                if (rustTelemetry.isNotBlank()) {
+                ToggleRow(
+                    label = "Don't affect subwoofer (keep sub-bass < ${draft.concertHallSubCutoffHz} Hz dry & clean)",
+                    checked = draft.concertHallPreserveSubwoofer,
+                    onCheckedChange = { keepSub ->
+                        draft = draft.copy(concertHallPreserveSubwoofer = keepSub)
+                        onAudioDspChanged(
+                            keepSub,
+                            draft.concertHallSubCutoffHz,
+                            draft.equalizerPreset,
+                            draft.dspHighPassHz,
+                            draft.dspLowPassHz
+                        )
+                    }
+                )
+                if (draft.concertHallPreserveSubwoofer) {
                     Text(
-                        text = "Telemetry: $rustTelemetry",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 12.sp
+                        text = "Subwoofer Cutoff Frequency: ${draft.concertHallSubCutoffHz} Hz (10–120 Hz)",
+                        color = Color(0xFFCBD5E1),
+                        fontSize = 13.sp
                     )
+                    Slider(
+                        value = draft.concertHallSubCutoffHz.toFloat(),
+                        onValueChange = { value ->
+                            val hz = value.roundToInt().coerceIn(10, 120)
+                            draft = draft.copy(concertHallSubCutoffHz = hz)
+                            onAudioDspChanged(
+                                draft.concertHallPreserveSubwoofer,
+                                hz,
+                                draft.equalizerPreset,
+                                draft.dspHighPassHz,
+                                draft.dspLowPassHz
+                            )
+                        },
+                        valueRange = 10f..120f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color(0xFFA78BFA),
+                            activeTrackColor = Color(0xFF8B5CF6),
+                            inactiveTrackColor = Color(0xFF1E293B)
+                        )
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf(10, 20, 30, 40, 50, 60, 80, 100, 120).forEach { hz ->
+                            ChoiceChip(
+                                label = "$hz Hz",
+                                selected = draft.concertHallSubCutoffHz == hz,
+                                accent = Color(0xFF8B5CF6),
+                                onClick = {
+                                    draft = draft.copy(concertHallSubCutoffHz = hz)
+                                    onAudioDspChanged(
+                                        draft.concertHallPreserveSubwoofer,
+                                        hz,
+                                        draft.equalizerPreset,
+                                        draft.dspHighPassHz,
+                                        draft.dspLowPassHz
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                Text("Equalizer Preset", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    EqualizerPreset.entries.forEach { preset ->
+                        ChoiceChip(
+                            label = preset.displayLabel,
+                            selected = draft.equalizerPreset == preset,
+                            accent = Color(0xFF8B5CF6),
+                            onClick = {
+                                draft = draft.copy(equalizerPreset = preset)
+                                onAudioDspChanged(
+                                    draft.concertHallPreserveSubwoofer,
+                                    draft.concertHallSubCutoffHz,
+                                    preset,
+                                    draft.dspHighPassHz,
+                                    draft.dspLowPassHz
+                                )
+                            }
+                        )
+                    }
+                }
+
+                Text("High-Pass Frequency Cutoff (Subsonic / Door Filter)", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0, 10, 15, 20, 30, 40, 50, 60, 80, 100, 120).forEach { hz ->
+                        ChoiceChip(
+                            label = if (hz == 0) "Off (Full)" else "$hz Hz",
+                            selected = draft.dspHighPassHz == hz,
+                            accent = Color(0xFF8B5CF6),
+                            onClick = {
+                                draft = draft.copy(dspHighPassHz = hz)
+                                onAudioDspChanged(
+                                    draft.concertHallPreserveSubwoofer,
+                                    draft.concertHallSubCutoffHz,
+                                    draft.equalizerPreset,
+                                    hz,
+                                    draft.dspLowPassHz
+                                )
+                            }
+                        )
+                    }
+                }
+
+                Text("Low-Pass Frequency Cutoff (Treble Roll-Off)", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0, 18000, 15000, 12000, 10000, 8000).forEach { hz ->
+                        val label = if (hz == 0) "Off (Full)" else "${hz / 1000} kHz"
+                        ChoiceChip(
+                            label = label,
+                            selected = draft.dspLowPassHz == hz,
+                            accent = Color(0xFF8B5CF6),
+                            onClick = {
+                                draft = draft.copy(dspLowPassHz = hz)
+                                onAudioDspChanged(
+                                    draft.concertHallPreserveSubwoofer,
+                                    draft.concertHallSubCutoffHz,
+                                    draft.equalizerPreset,
+                                    draft.dspHighPassHz,
+                                    hz
+                                )
+                            }
+                        )
+                    }
                 }
             }
 
-            // Vehicle / OEM Emblem & Name
+            // 4. Vehicle / OEM Emblem & Name
             SettingsSection(title = "Vehicle / OEM Identity") {
                 Text(
                     text = "Customize the CarPlay home-button icon & label, Android Auto vehicle identity, and OpenDrive header.",
@@ -324,9 +588,12 @@ fun SettingsScreen(
                 }
             }
 
-            // Apple CarPlay (xcertplay)
+            // 5. Apple CarPlay (xcertplay)
             SettingsSection(title = "Apple CarPlay (xcertplay)") {
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedButton(onClick = onPickCarPlayCert) {
                         Text(
                             text = if (draft.carPlayLocalCertUri.isBlank()) {
@@ -356,7 +623,7 @@ fun SettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CarPlayTransportMode.entries.forEach { mode ->
                         ChoiceChip(
-                            label = mode.name,
+                            label = mode.displayLabel,
                             selected = draft.carPlayTransport == mode,
                             accent = Color(0xFF0A84FF),
                             onClick = { draft = draft.copy(carPlayTransport = mode) }
@@ -365,7 +632,10 @@ fun SettingsScreen(
                 }
 
                 Text("CarPlay Resolution", color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     CarPlayResolutionPreset.entries.forEach { preset ->
                         val chipLabel = if (preset == CarPlayResolutionPreset.NATIVE) {
                             "Auto (${detectedScreenWidth}x$detectedScreenHeight)"
@@ -415,7 +685,10 @@ fun SettingsScreen(
                 }
 
                 Text("Display Scale & Frame Rate", color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     listOf(5, 7, 8, 9, 10).forEach { tenths ->
                         val scaleLabel = if (tenths == 10) "1.0x (Full)" else "${tenths / 10}.${tenths % 10}x"
                         ChoiceChip(
@@ -439,7 +712,7 @@ fun SettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CarPlayHotspotMode.entries.forEach { hs ->
                         ChoiceChip(
-                            label = hs.name,
+                            label = hs.displayLabel,
                             selected = draft.carPlayHotspotMode == hs,
                             accent = Color(0xFF0A84FF),
                             onClick = { draft = draft.copy(carPlayHotspotMode = hs) }
@@ -487,13 +760,13 @@ fun SettingsScreen(
                 )
             }
 
-            // Android Auto (open-headunit)
+            // 6. Android Auto (open-headunit)
             SettingsSection(title = "Android Auto (open-headunit)") {
                 Text("Default Transport", color = Color(0xFFCBD5E1), fontSize = 13.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AndroidAutoTransportMode.entries.forEach { mode ->
                         ChoiceChip(
-                            label = mode.name,
+                            label = mode.displayLabel,
                             selected = draft.aaTransport == mode,
                             accent = Color(0xFF30D158),
                             onClick = { draft = draft.copy(aaTransport = mode) }
@@ -505,7 +778,7 @@ fun SettingsScreen(
                     Box(modifier = Modifier.weight(0.7f)) {
                         DarkTextField(
                             value = draft.aaServerIp,
-                            label = "Headunit Server IP (for HEADUNIT_SERVER_TCP)",
+                            label = "Self Mode IP (127.0.0.1 for same device)",
                             onValueChange = { draft = draft.copy(aaServerIp = it) }
                         )
                     }
@@ -531,7 +804,10 @@ fun SettingsScreen(
                 )
 
                 Text("Projection Resolution", color = Color(0xFFCBD5E1), fontSize = 13.sp)
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     AndroidAutoResolution.entries.forEach { res ->
                         val chipLabel = if (res == AndroidAutoResolution.AUTO) {
                             val resolved = AndroidAutoDisplayResolver.resolve(
@@ -552,11 +828,34 @@ fun SettingsScreen(
                     }
                 }
 
+                Text("Display Density (DPI) & Frame Rate", color = Color(0xFFCBD5E1), fontSize = 13.sp)
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf(0, 140, 160, 220, 280, 320).forEach { dpi ->
+                        ChoiceChip(
+                            label = if (dpi == 0) "Auto DPI" else "$dpi DPI",
+                            selected = draft.aaDensityDpi == dpi,
+                            accent = Color(0xFF30D158),
+                            onClick = { draft = draft.copy(aaDensityDpi = dpi) }
+                        )
+                    }
+                    listOf(30, 60).forEach { fps ->
+                        ChoiceChip(
+                            label = "$fps FPS",
+                            selected = draft.aaFps == fps,
+                            accent = Color(0xFF30D158),
+                            onClick = { draft = draft.copy(aaFps = fps) }
+                        )
+                    }
+                }
+
                 Text("Video Codec", color = Color(0xFFCBD5E1), fontSize = 13.sp)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AndroidAutoVideoCodec.entries.forEach { codec ->
                         ChoiceChip(
-                            label = codec.name,
+                            label = codec.displayLabel,
                             selected = draft.aaCodec == codec,
                             accent = Color(0xFF30D158),
                             onClick = { draft = draft.copy(aaCodec = codec) }
@@ -564,7 +863,10 @@ fun SettingsScreen(
                     }
                 }
 
-                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     OutlinedButton(onClick = onPickAaCert) {
                         Text(
                             if (draft.aaClientCertUri.isBlank()) "Import AA TLS Cert" else "AA Cert Imported",
@@ -586,7 +888,7 @@ fun SettingsScreen(
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     AndroidAutoHotspotMode.entries.forEach { hs ->
                         ChoiceChip(
-                            label = hs.name,
+                            label = hs.displayLabel,
                             selected = draft.aaHotspotMode == hs,
                             accent = Color(0xFF30D158),
                             onClick = {
@@ -632,7 +934,88 @@ fun SettingsScreen(
                     onCheckedChange = { draft = draft.copy(aaNightMode = it) }
                 )
             }
-            LegalAndCreditsSection(appVersion = "1.0")
+
+            // 7. Version Info & GitHub Updates
+            SettingsSection(title = "Version Info & GitHub Updates") {
+                Text(
+                    text = "OpenDrive v${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE}) · Rust Core v$rustEngineVersion",
+                    color = Color.White,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Modules: CarPlay (xcertplay) · Android Auto (open-headunit) · Repository: github.com/aspxcts777/opendrive",
+                    color = Color(0xFF94A3B8),
+                    fontSize = 12.sp
+                )
+                when (updateState) {
+                    GitHubUpdateState.Idle -> {
+                        Text(
+                            text = "Tap Check for Updates to query the latest release on GitHub.",
+                            color = Color(0xFF94A3B8),
+                            fontSize = 12.sp
+                        )
+                    }
+                    GitHubUpdateState.Checking -> {
+                        Text(
+                            text = "Checking GitHub for updates...",
+                            color = Color(0xFF60A5FA),
+                            fontSize = 13.sp
+                        )
+                    }
+                    is GitHubUpdateState.UpToDate -> {
+                        Text(
+                            text = "Up to date (v${updateState.currentVersion}; latest GitHub v${updateState.latestVersion}).",
+                            color = Color(0xFF86EFAC),
+                            fontSize = 13.sp
+                        )
+                    }
+                    is GitHubUpdateState.UpdateAvailable -> {
+                        Text(
+                            text = "New version available: v${updateState.latestVersion} (${updateState.releaseTitle})",
+                            color = Color(0xFF60A5FA),
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        if (updateState.releaseNotes.isNotBlank()) {
+                            Text(
+                                text = updateState.releaseNotes.take(400),
+                                color = Color(0xFFCBD5E1),
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                    is GitHubUpdateState.Error -> {
+                        Text(
+                            text = "Update check: ${updateState.message}",
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = onCheckForUpdates,
+                        enabled = updateState !is GitHubUpdateState.Checking,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF0A84FF))
+                    ) {
+                        Text("Check for Updates", color = Color.White, fontSize = 13.sp)
+                    }
+                    if (updateState is GitHubUpdateState.UpdateAvailable) {
+                        OutlinedButton(
+                            onClick = { onOpenUrl(updateState.apkDownloadUrl ?: updateState.releaseUrl) }
+                        ) {
+                            Text(
+                                text = if (updateState.apkDownloadUrl != null) "Download APK" else "Open Release",
+                                color = Color.White,
+                                fontSize = 13.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            LegalAndCreditsSection(appVersion = BuildConfig.VERSION_NAME)
         }
     }
 }
@@ -661,6 +1044,30 @@ private fun SettingsSection(
 }
 
 @Composable
+private fun PrereqRow(
+    label: String,
+    ready: Boolean,
+    detail: String
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = label, color = Color(0xFFE2E8F0), fontSize = 13.sp, fontWeight = FontWeight.Medium)
+            Text(text = detail, color = Color(0xFF94A3B8), fontSize = 12.sp)
+        }
+        Text(
+            text = if (ready) "Ready" else "Action Needed",
+            color = if (ready) Color(0xFF30D158) else Color(0xFFF59E0B),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
 private fun ToggleRow(
     label: String,
     checked: Boolean,
@@ -671,7 +1078,7 @@ private fun ToggleRow(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = label, color = Color(0xFFE2E8F0), fontSize = 14.sp)
+        Text(text = label, color = Color(0xFFE2E8F0), fontSize = 14.sp, modifier = Modifier.weight(1f))
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

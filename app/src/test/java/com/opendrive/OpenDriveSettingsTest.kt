@@ -1,7 +1,9 @@
 package com.opendrive
 
+import com.opendrive.androidauto.AndroidAutoDisplayResolver
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
+import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayMfiMode
 import com.opendrive.carplay.CarPlayResolutionPreset
 import com.opendrive.carplay.CarPlayTransportMode
@@ -91,5 +93,26 @@ class OpenDriveSettingsTest {
             CarPlayTransportMode.WIRELESS,
             updatedTransport.resolveReconnectCarPlayTransport(previous, CarPlayTransportMode.WIRED)
         )
+    }
+
+    @Test
+    fun newV110SettingsDefaultsAndAdaptiveDpiWorkCleanly() {
+        val defaults = OpenDriveSettings()
+        assertTrue(defaults.autoEnablePrerequisites)
+        assertTrue(defaults.autoOpenPreviousDevice)
+        assertTrue(defaults.concertHallPreserveSubwoofer)
+        assertEquals(EqualizerPreset.FLAT, defaults.equalizerPreset)
+        assertEquals(0, defaults.dspHighPassHz)
+        assertEquals(0, defaults.dspLowPassHz)
+        assertEquals(0, defaults.aaDensityDpi)
+
+        val hd = AndroidAutoDisplayResolver.resolve(AndroidAutoResolution.RES_1280x720, 1280, 720)
+        val fhd = AndroidAutoDisplayResolver.resolve(AndroidAutoResolution.RES_1920x1080, 1920, 1080)
+        val qhd = AndroidAutoDisplayResolver.resolve(AndroidAutoResolution.RES_2560x1440, 2560, 1440)
+        assertEquals(160, AndroidAutoDisplayResolver.effectiveDensityDpi(0, hd))
+        assertEquals(220, AndroidAutoDisplayResolver.effectiveDensityDpi(0, fhd))
+        assertEquals(300, AndroidAutoDisplayResolver.effectiveDensityDpi(0, qhd))
+        assertEquals(240, AndroidAutoDisplayResolver.effectiveDensityDpi(240, fhd))
+        assertEquals("Self Mode", AndroidAutoTransportMode.HEADUNIT_SERVER_TCP.displayLabel)
     }
 }

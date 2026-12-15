@@ -4,6 +4,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,12 +28,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,16 +59,19 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlin.math.roundToInt
+import com.opendrive.BuildConfig
 import com.opendrive.R
 import com.opendrive.androidauto.AndroidAutoDisplayResolver
 import com.opendrive.androidauto.AndroidAutoResolution
 import com.opendrive.androidauto.AndroidAutoTransportMode
+import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayResolutionPreset
 import com.opendrive.carplay.CarPlayTransportMode
 import com.opendrive.session.OpenDriveUiState
+import com.opendrive.update.GitHubUpdateState
 import com.opendrive.usb.DetectedUsbDevice
 import com.opendrive.usb.DetectedUsbRole
+import kotlin.math.roundToInt
 
 @Composable
 fun HomeScreen(
@@ -74,6 +81,10 @@ fun HomeScreen(
     onRequestUsbPermission: (DetectedUsbDevice) -> Unit,
     onRefreshDevices: () -> Unit,
     onConcertHallChanged: (enabled: Boolean, intensity: Float) -> Unit = { _, _ -> },
+    onEqualizerChanged: (EqualizerPreset) -> Unit = {},
+    onPreserveSubChanged: (Boolean) -> Unit = {},
+    onFixPrerequisites: () -> Unit = {},
+    onCheckForUpdates: () -> Unit = {},
     onOpenSettings: () -> Unit
 ) {
     var concertHallSliderExpanded by rememberSaveable { mutableStateOf(false) }
@@ -104,7 +115,7 @@ fun HomeScreen(
             .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Header: OEM / OpenDrive branding + Rust engine status + Settings button
+        // Header: OEM / OpenDrive branding + Version + Readiness + Rust Core status + Settings
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -136,19 +147,30 @@ fun HomeScreen(
                 }
                 val displayBrand = uiState.settings.oemName.trim().ifBlank { "OpenDrive" }
                 Column {
-                    Text(
-                        text = displayBrand,
-                        color = Color.White,
-                        fontSize = 26.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = displayBrand,
+                            color = Color.White,
+                            fontSize = 26.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "v${BuildConfig.VERSION_NAME}",
+                            color = Color(0xFF64748B),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     Text(
                         text = if (displayBrand == "OpenDrive") {
                             "Unified Wired & Wireless CarPlay + Android Auto Receiver"
                         } else {
-                            "Powered by OpenDrive · Wired & Wireless CarPlay + Android Auto"
+                            "Powered by OpenDrive v${BuildConfig.VERSION_NAME} · CarPlay & Android Auto"
                         },
                         color = Color(0xFF94A3B8),
                         fontSize = 13.sp,
@@ -159,16 +181,34 @@ fun HomeScreen(
             }
 
             Row(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
+                val updateState = uiState.updateState
+                if (updateState is GitHubUpdateState.UpdateAvailable) {
+                    StatusPill(
+                        label = "Update v${updateState.latestVersion}",
+                        dotColor = Color(0xFF0A84FF),
+                        onClick = onOpenSettings
+                    )
+                }
+
+                if (uiState.prerequisites.issueCount > 0) {
+                    StatusPill(
+                        label = "Setup (${uiState.prerequisites.issueCount})",
+                        dotColor = Color(0xFFF59E0B),
+                        onClick = onFixPrerequisites
+                    )
+                }
+
                 StatusPill(
                     label = if (uiState.rustEngineReady) {
                         "Rust Core v${uiState.rustEngineVersion}: Ready"
                     } else {
                         "Rust Core: Fallback"
                     },
-                    dotColor = if (uiState.rustEngineReady) Color(0xFF30D158) else Color(0xFFF59E0B)
+                    dotColor = if (uiState.rustEngineReady) Color(0xFF30D158) else Color(0xFFF59E0B),
+                    onClick = onCheckForUpdates
                 )
 
                 OutlinedButton(
@@ -228,7 +268,7 @@ fun HomeScreen(
             }
             ReceiverCard(
                 title = "Android Auto",
-                subtitle = "Powered by open-headunit · $aaResSummary · ${uiState.settings.aaCodec.name}",
+                subtitle = "Powered by open-headunit · $aaResSummary · ${uiState.settings.aaCodec.displayLabel}",
                 badge = "ANDROID AUTO",
                 accentColor = Color(0xFF30D158),
                 modifier = Modifier
@@ -238,14 +278,14 @@ fun HomeScreen(
                 onPrimaryAction = { onStartAndroidAuto(AndroidAutoTransportMode.WIRED_USB) },
                 secondaryActions = listOf(
                     "Wireless Native" to { onStartAndroidAuto(AndroidAutoTransportMode.WIRELESS_NATIVE) },
-                    "Headunit TCP" to { onStartAndroidAuto(AndroidAutoTransportMode.HEADUNIT_SERVER_TCP) }
+                    "Self Mode" to { onStartAndroidAuto(AndroidAutoTransportMode.HEADUNIT_SERVER_TCP) }
                 )
             )
         }
 
         Spacer(modifier = Modifier.height(10.dp))
 
-        // Shared Concert Hall DSP bar (CarPlay + Android Auto media output)
+        // Shared Concert Hall & Audio DSP bar (plain text label + Switch + collapsible EQ/Slider)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -260,58 +300,67 @@ fun HomeScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Button(
-                        onClick = {
+                    modifier = Modifier
+                        .weight(1f)
+                        .clickable {
                             val nextEnabled = !uiState.settings.concertHallEnabled
                             if (nextEnabled) concertHallSliderExpanded = true
                             onConcertHallChanged(nextEnabled, uiState.settings.concertHallIntensity)
                         },
-                        shape = RoundedCornerShape(12.dp),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = if (uiState.settings.concertHallEnabled) {
-                                Color(0xFF8B5CF6)
-                            } else {
-                                Color(0xFF1E293B)
-                            },
-                            contentColor = Color.White
-                        )
-                    ) {
-                        val pct = (uiState.settings.concertHallIntensity * 100).roundToInt()
-                        Text(
-                            text = if (uiState.settings.concertHallEnabled) {
-                                "Concert Hall Effect: On ($pct%)"
-                            } else {
-                                "Concert Hall Effect: Off"
-                            },
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val pct = (uiState.settings.concertHallIntensity * 100).roundToInt()
+                    Text(
+                        text = if (uiState.settings.concertHallEnabled) {
+                            "Concert Hall Effect · On ($pct%)"
+                        } else {
+                            "Concert Hall Effect · Off"
+                        },
+                        color = if (uiState.settings.concertHallEnabled) Color(0xFFC4B5FD) else Color.White,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    val eqSuffix = if (uiState.settings.equalizerPreset != EqualizerPreset.FLAT) {
+                        " · EQ: ${uiState.settings.equalizerPreset.displayLabel}"
+                    } else {
+                        ""
                     }
                     Text(
-                        text = "Applies to CarPlay & Android Auto media",
+                        text = "Applies to CarPlay & AA media$eqSuffix",
                         color = Color(0xFF94A3B8),
                         fontSize = 12.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconButton(
-                    onClick = { concertHallSliderExpanded = !concertHallSliderExpanded }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    Icon(
-                        imageVector = keyboardArrowUpIcon,
-                        contentDescription = if (concertHallSliderExpanded) {
-                            "Collapse Concert Hall slider"
-                        } else {
-                            "Expand Concert Hall slider"
-                        },
-                        tint = Color.White,
-                        modifier = Modifier.rotate(if (concertHallSliderExpanded) 0f else 180f)
+                    Switch(
+                        checked = uiState.settings.concertHallEnabled,
+                        onCheckedChange = { nextEnabled ->
+                            if (nextEnabled) concertHallSliderExpanded = true
+                            onConcertHallChanged(nextEnabled, uiState.settings.concertHallIntensity)
+                        }
                     )
+                    IconButton(
+                        onClick = { concertHallSliderExpanded = !concertHallSliderExpanded }
+                    ) {
+                        Icon(
+                            imageVector = keyboardArrowUpIcon,
+                            contentDescription = if (concertHallSliderExpanded) {
+                                "Collapse Audio DSP panel"
+                            } else {
+                                "Expand Audio DSP panel"
+                            },
+                            tint = Color.White,
+                            modifier = Modifier.rotate(if (concertHallSliderExpanded) 0f else 180f)
+                        )
+                    }
                 }
             }
             if (concertHallSliderExpanded) {
@@ -327,6 +376,49 @@ fun HomeScreen(
                         inactiveTrackColor = Color(0xFF1E293B)
                     )
                 )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        EqualizerPreset.entries.forEach { preset ->
+                            val selected = uiState.settings.equalizerPreset == preset
+                            FilterChip(
+                                selected = selected,
+                                onClick = { onEqualizerChanged(preset) },
+                                label = { Text(preset.displayLabel, fontSize = 11.sp) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = Color(0xFF8B5CF6),
+                                    selectedLabelColor = Color.White,
+                                    containerColor = Color(0xFF1E293B),
+                                    labelColor = Color(0xFFCBD5E1)
+                                )
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.padding(start = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = "Keep Sub Clean (${uiState.settings.concertHallSubCutoffHz} Hz)",
+                            color = Color(0xFFCBD5E1),
+                            fontSize = 11.sp
+                        )
+                        Switch(
+                            checked = uiState.settings.concertHallPreserveSubwoofer,
+                            onCheckedChange = onPreserveSubChanged
+                        )
+                    }
+                }
             }
         }
 
@@ -358,8 +450,14 @@ fun HomeScreen(
                     "USB: No devices attached"
                 } else {
                     uiState.usbDevices.joinToString(" | ") { dev ->
+                        val roleLabel = when (dev.role) {
+                            DetectedUsbRole.APPLE_IPHONE -> "iPhone"
+                            DetectedUsbRole.ANDROID_PHONE -> "Android"
+                            DetectedUsbRole.MFI_CH341_BRIDGE -> "MFi Bridge"
+                            DetectedUsbRole.UNKNOWN -> "USB Device"
+                        }
                         val perm = if (dev.hasPermission) "permitted" else "tap Grant USB"
-                        "${dev.displayName} [${dev.role.name}, $perm]"
+                        "${dev.displayName} [$roleLabel, $perm]"
                     }
                 }
                 val wifiCaps = uiState.wifiCapabilities
@@ -460,7 +558,6 @@ private fun ReceiverCard(
                 )
             }
 
-            // Always pinned inside card bounds; wraps cleanly if needed without clipping.
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -505,12 +602,17 @@ private fun ReceiverCard(
 }
 
 @Composable
-private fun StatusPill(label: String, dotColor: Color) {
+private fun StatusPill(
+    label: String,
+    dotColor: Color,
+    onClick: (() -> Unit)? = null
+) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(999.dp))
             .background(Color(0xFF141821))
-            .padding(horizontal = 14.dp, vertical = 8.dp),
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -520,6 +622,12 @@ private fun StatusPill(label: String, dotColor: Color) {
                 .clip(CircleShape)
                 .background(dotColor)
         )
-        Text(text = label, color = Color(0xFFE2E8F0), fontSize = 12.sp)
+        Text(
+            text = label,
+            color = Color(0xFFE2E8F0),
+            fontSize = 12.sp,
+            maxLines = 1,
+            softWrap = false
+        )
     }
 }

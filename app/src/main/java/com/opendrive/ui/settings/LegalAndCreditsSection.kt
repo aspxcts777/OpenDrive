@@ -44,7 +44,7 @@ private enum class LegalDialogType(val title: String) {
 @Composable
 fun LegalAndCreditsSection(
     modifier: Modifier = Modifier,
-    appVersion: String = "1.0"
+    appVersion: String = com.opendrive.BuildConfig.VERSION_NAME
 ) {
     var expanded by remember { mutableStateOf(false) }
     var activeDialog by remember { mutableStateOf<LegalDialogType?>(null) }

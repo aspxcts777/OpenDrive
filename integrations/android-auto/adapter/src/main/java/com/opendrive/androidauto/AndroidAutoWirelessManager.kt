@@ -74,6 +74,8 @@ class AndroidAutoWirelessManager(
     @Volatile private var nsdListener: NsdManager.RegistrationListener? = null
     @Volatile private var localOnlyHotspot: WifiManager.LocalOnlyHotspotReservation? = null
     @Volatile private var multicastLock: WifiManager.MulticastLock? = null
+    @Volatile private var wifiPerfLock: WifiManager.WifiLock? = null
+    @Volatile private var wifiLowLatencyLock: WifiManager.WifiLock? = null
     @Volatile private var p2pManager: WifiP2pManager? = null
     @Volatile private var p2pChannel: WifiP2pManager.Channel? = null
 
@@ -83,6 +85,7 @@ class AndroidAutoWirelessManager(
         if (!running.compareAndSet(false, true)) return
         val preStartIfaces = snapshotInterfaceNames()
         acquireMulticastLock()
+        acquireWifiPerformanceLocks()
         startTcpServer()
         registerNsd()
         when (config.hotspotMode) {
@@ -107,6 +110,10 @@ class AndroidAutoWirelessManager(
         runCatching { serverSocket?.close() }
         serverSocket = null
         unregisterNsd()
+        runCatching { wifiLowLatencyLock?.let { if (it.isHeld) it.release() } }
+        wifiLowLatencyLock = null
+        runCatching { wifiPerfLock?.let { if (it.isHeld) it.release() } }
+        wifiPerfLock = null
         runCatching { multicastLock?.let { if (it.isHeld) it.release() } }
         multicastLock = null
         runCatching { localOnlyHotspot?.close() }
@@ -134,6 +141,25 @@ class AndroidAutoWirelessManager(
                 acquire()
             }
             multicastLock = lock
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireWifiPerformanceLocks() {
+        val wifiMgr = appContext.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        runCatching {
+            if (wifiPerfLock == null) {
+                wifiPerfLock = wifiMgr.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "opendrive-aa-perf").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && wifiLowLatencyLock == null) {
+                wifiLowLatencyLock = wifiMgr.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "opendrive-aa-ll").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }
         }
     }
 
@@ -442,11 +468,28 @@ class AndroidAutoWirelessManager(
                         securityMode = Wireless.SecurityMode.OPEN
                     )
                     onStatus("LAN", fallbackIp, "Listening on $fallbackIp:$AA_TCP_PORT")
+                } else if (config.manualHotspotSsid.isNotBlank()) {
+                    AppLog.w("AndroidAutoWirelessManager: LocalOnlyHotspot failed ($reason), falling back to manual hotspot")
+                    startManualHotspot()
+                } else if (config.hotspotMode == AndroidAutoHotspotMode.LOCAL_ONLY_HOTSPOT &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                ) {
+                    AppLog.w("AndroidAutoWirelessManager: LocalOnlyHotspot failed ($reason), falling back to Wi-Fi P2P")
+                    startWifiP2pGroupFallback(preStartIfaces)
                 } else {
                     onError("Failed to start hotspot (reason=$reason)")
                 }
             }
         }, mainHandler)
+    }
+
+    private fun startWifiP2pGroupFallback(preStartIfaces: Set<String>) {
+        // Avoid infinite fallback ping-pong if Wi-Fi P2P also fails
+        if (p2pManager != null) {
+            onError("Could not start Wi-Fi P2P or Local Hotspot. Ensure Wi-Fi and Location are enabled.")
+            return
+        }
+        startWifiP2pGroup(preStartIfaces)
     }
 
     private fun startManualHotspot() {

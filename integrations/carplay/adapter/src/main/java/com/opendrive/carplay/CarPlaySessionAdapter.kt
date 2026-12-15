@@ -215,12 +215,18 @@ class CarPlaySessionAdapter(
                 streamHeight = resolvedDisplay.heightPixels
                 attachedSurface
             }
+            val audioBufferDurationMs = if (config.transport == CarPlayTransportMode.WIRELESS) {
+                700
+            } else {
+                com.shilapi.xcertplay.media.MainMediaAudioBuffer.DEFAULT_DURATION_MS
+            }
             val sink = AndroidMediaSink(
                 context = appContext,
                 surface = currentSurface,
                 videoWidth = resolvedDisplay.widthPixels,
                 videoHeight = resolvedDisplay.heightPixels,
                 preferSoftwareHevcDecoder = config.preferSoftwareHevc,
+                mainMediaAudioBufferDurationMs = audioBufferDurationMs,
                 audioFocus = focus,
                 mediaPcmFilterFactory = mediaPcmFilterFactory,
                 onScreenStreamActiveChanged = { type, active ->
@@ -402,6 +408,8 @@ class CarPlaySessionAdapter(
     fun detachSurface(surface: Surface) = synchronized(lock) {
         if (attachedSurface === surface) {
             attachedSurface = null
+            attachedSurfaceWidth = 0
+            attachedSurfaceHeight = 0
         }
         mediaSink?.clearSurface(STREAM_TYPE_MAIN_SCREEN, surface)
     }
@@ -698,7 +706,7 @@ class CarPlaySessionAdapter(
                 modelIdentifier = config.model.ifBlank { "OpenDrive" },
                 manufacturer = config.manufacturer.ifBlank { "OpenDrive" },
                 serialNumber = "OPENDRIVE001",
-                firmwareVersion = "0.1.0",
+                firmwareVersion = "1.1.0",
                 hardwareVersion = "1.0",
                 carPlayUsbInterfaceNumber = 3,
                 externalAccessoryProtocol = "com.opendrive",
@@ -735,12 +743,13 @@ class CarPlaySessionAdapter(
             fps = sanitizedFps
         )
         val scaled = CarPlayDisplayScale.apply(rawDisplay, config.displayScaleTenths)
+        val adaptiveReferenceMm = ((200.0 * baseW / 1920.0).toInt()).coerceIn(100, 400)
         val phys = AirPlayDisplaySettings.resolvePhysicalSizeMm(
             currentWidthPixels = scaled.widthPixels,
             currentHeightPixels = scaled.heightPixels,
             maximumWidthPixels = baseW.coerceAtLeast(320),
             maximumHeightPixels = baseH.coerceAtLeast(240),
-            referenceMillimeters = AirPlayDisplaySettings.sanitizeWidthPhysicalMm(config.widthPhysicalMm),
+            referenceMillimeters = AirPlayDisplaySettings.sanitizeWidthPhysicalMm(adaptiveReferenceMm),
             basis = AirPlayPhysicalSizeBasis.WIDTH
         )
         return scaled.copy(
