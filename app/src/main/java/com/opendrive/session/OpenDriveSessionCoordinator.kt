@@ -1,19 +1,29 @@
 package com.opendrive.session
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.bluetooth.BluetoothAdapter
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.hardware.usb.UsbDevice
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
+import android.provider.Settings
 import android.view.MotionEvent
 import android.view.Surface
+import androidx.core.app.NotificationCompat
 import androidx.core.content.FileProvider
 import com.opendrive.BuildConfig
 import com.opendrive.MainActivity
 import com.opendrive.androidauto.AndroidAutoAdapterState
 import com.opendrive.androidauto.AndroidAutoCoreStage
+import com.opendrive.androidauto.AndroidAutoHotspotMode
 import com.opendrive.androidauto.AndroidAutoKeyStore
 import com.opendrive.androidauto.AndroidAutoSessionAdapter
 import com.opendrive.androidauto.AndroidAutoTransportMode
@@ -21,6 +31,7 @@ import com.opendrive.audio.ConcertHallDspController
 import com.opendrive.audio.EqualizerPreset
 import com.opendrive.carplay.CarPlayAdapterState
 import com.opendrive.carplay.CarPlayCoreStage
+import com.opendrive.carplay.CarPlayHotspotMode
 import com.opendrive.carplay.CarPlayMfiMode
 import com.opendrive.carplay.CarPlaySessionAdapter
 import com.opendrive.carplay.CarPlayTransportMode
@@ -34,17 +45,21 @@ import com.opendrive.usb.DetectedUsbDevice
 import com.opendrive.usb.DetectedUsbRole
 import com.opendrive.usb.UsbManager
 import com.opendrive.wireless.BluetoothManager
+import com.opendrive.wireless.HeadunitHotspotController
 import com.opendrive.wireless.PairedPhoneDevice
 import com.opendrive.wireless.WifiDirectCapabilities
 import com.opendrive.wireless.WifiDirectManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 data class OpenDriveUiState(
@@ -70,6 +85,10 @@ data class OpenDriveUiState(
     val detectedScreenWidth: Int = 1920,
     val detectedScreenHeight: Int = 1080,
     val pendingCarPlayVpnRequest: Int = 0,
+    val wirelessTakingTooLong: Boolean = false,
+    val wifiDirectFallbackNotice: String? = null,
+    val showHotspotFallbackActions: Boolean = false,
+    val pendingHotspotSettingsRedirect: Int = 0,
     val activeCarPlayTransport: CarPlayTransportMode? = null,
     val activeAaTransport: AndroidAutoTransportMode? = null,
     val prerequisites: SystemPrerequisitesStatus = SystemPrerequisitesStatus(),
@@ -99,8 +118,35 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     @Volatile private var activeAaTransport: AndroidAutoTransportMode? = null
     @Volatile private var activeWiredUsbDevice: UsbDevice? = null
     @Volatile private var activeSessionUsbDeviceId: Int? = null
+    private var wirelessWaitJob: Job? = null
+    private var wirelessWaitGeneration: Int = 0
+    private var handledFallbackGeneration: Int = -1
+    private var reconnectJob: Job? = null
+    @Volatile private var reconnectAttempt: Int = 0
+    @Volatile private var userStoppedSession: Boolean = false
+    @Volatile private var aaExitedToHome: Boolean = false
+    @Volatile private var aaExitedAtMs: Long = 0L
+    @Volatile private var lastStartedMode: ProjectionMode? = null
+    @Volatile private var lastCarPlayTransport: CarPlayTransportMode? = null
+    @Volatile private var lastAaTransport: AndroidAutoTransportMode? = null
 
-    private val carPlayAdapter = CarPlaySessionAdapter(
+    private val bluetoothOnReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+            val state = intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR)
+            if (state != BluetoothAdapter.STATE_ON) return
+            refreshHardwareInventory()
+            if (userStoppedSession) return
+            val active = _uiState.value.activeMode
+            if (active == null && _uiState.value.settings.autoOpenPreviousDevice) {
+                tryAutoOpenRememberedDeviceOnLaunch(appContext)
+            } else if (active != null && !_uiState.value.isStreaming && _uiState.value.errorMessage != null) {
+                scheduleBoundedReconnect(immediate = true)
+            }
+        }
+    }
+
+    private val carPlayAdapter: CarPlaySessionAdapter = CarPlaySessionAdapter(
         context = appContext,
         onOemHomeRequested = ::launchHeadunitHomeScreen,
         mediaPcmFilterFactory = ConcertHallDspController::createMediaPcmFilter
@@ -117,12 +163,22 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         }
         if (stage == CarPlayCoreStage.FAILED && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
             OpenDriveService.stop(appContext)
+            if (!userStoppedSession && carPlayAdapter.state.value.retryableError) {
+                scheduleBoundedReconnect()
+            }
         }
-        refreshTelemetry()
+        if (stage == CarPlayCoreStage.STREAMING) {
+            reconnectAttempt = 0
+            reconnectJob?.cancel()
+        }
+        if (stage == CarPlayCoreStage.STREAMING || stage == CarPlayCoreStage.FAILED || stage == CarPlayCoreStage.IDLE) {
+            refreshTelemetry()
+        }
     }
 
-    private val androidAutoAdapter = AndroidAutoSessionAdapter(
+    private val androidAutoAdapter: AndroidAutoSessionAdapter = AndroidAutoSessionAdapter(
         context = appContext,
+        onOemHomeRequested = ::handleAndroidAutoOemExit,
         mediaPcmFilterFactory = ConcertHallDspController::createMediaPcmFilter
     ) { stage, detail, error ->
         synchronized(nativeEngineLock) {
@@ -137,8 +193,17 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         }
         if (stage == AndroidAutoCoreStage.FAILED && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
             OpenDriveService.stop(appContext)
+            if (!userStoppedSession && isRetryableAaFailure(error)) {
+                scheduleBoundedReconnect()
+            }
         }
-        refreshTelemetry()
+        if (stage == AndroidAutoCoreStage.STREAMING) {
+            reconnectAttempt = 0
+            reconnectJob?.cancel()
+        }
+        if (stage == AndroidAutoCoreStage.STREAMING || stage == AndroidAutoCoreStage.FAILED || stage == AndroidAutoCoreStage.IDLE) {
+            refreshTelemetry()
+        }
     }
 
     init {
@@ -173,6 +238,16 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         refreshHardwareInventory()
         refreshTelemetry()
         checkForUpdates(manual = false)
+        registerBluetoothStateListener()
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                AndroidAutoKeyStore.loadKeyManager(
+                    appContext,
+                    loadedSettings.aaClientCertUri,
+                    loadedSettings.aaClientKeyUri
+                )
+            }
+        }
 
         scope.launch {
             carPlayAdapter.state.collect { cp ->
@@ -185,6 +260,15 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 }
                 if (cp.streaming && _uiState.value.activeMode == ProjectionMode.CARPLAY) {
                     rememberActiveSession(ProjectionMode.CARPLAY, cp.peerName)
+                    wirelessWaitJob?.cancel()
+                }
+                val activeFallback = cp.wifiDirectFallbackRequired &&
+                    _uiState.value.activeMode == ProjectionMode.CARPLAY &&
+                    !cp.streaming
+                val fallbackMsg = if (activeFallback) {
+                    cp.wifiDirectFallbackMessage ?: HeadunitHotspotController.WIFI_DIRECT_FALLBACK_MESSAGE
+                } else {
+                    null
                 }
                 _uiState.update { cur ->
                     val active = cur.activeMode == ProjectionMode.CARPLAY
@@ -193,7 +277,15 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                         connectionStatus = if (active) cp.statusText else cur.connectionStatus,
                         detailText = if (active) cp.detail.ifBlank { cp.hotspotSsid.orEmpty() } else cur.detailText,
                         isStreaming = if (active) cp.streaming else cur.isStreaming,
+                        wirelessTakingTooLong = if (active && (cp.streaming || activeFallback)) false else cur.wirelessTakingTooLong,
+                        wifiDirectFallbackNotice = if (active) fallbackMsg else cur.wifiDirectFallbackNotice,
+                        showHotspotFallbackActions = if (active) activeFallback else cur.showHotspotFallbackActions,
                         errorMessage = if (active) cp.errorMessage else cur.errorMessage
+                    )
+                }
+                if (activeFallback) {
+                    handleWifiDirectFallbackTriggered(
+                        fallbackMsg ?: HeadunitHotspotController.WIFI_DIRECT_FALLBACK_MESSAGE
                     )
                 }
             }
@@ -210,6 +302,15 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 }
                 if (aa.streaming && _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO) {
                     rememberActiveSession(ProjectionMode.ANDROID_AUTO, aa.detail)
+                    wirelessWaitJob?.cancel()
+                }
+                val activeFallback = aa.wifiDirectFallbackRequired &&
+                    _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO &&
+                    !aa.streaming
+                val fallbackMsg = if (activeFallback) {
+                    aa.wifiDirectFallbackMessage ?: HeadunitHotspotController.WIFI_DIRECT_FALLBACK_MESSAGE
+                } else {
+                    null
                 }
                 _uiState.update { cur ->
                     val active = cur.activeMode == ProjectionMode.ANDROID_AUTO
@@ -218,7 +319,15 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                         connectionStatus = if (active) aa.statusText else cur.connectionStatus,
                         detailText = if (active) aa.detail.ifBlank { aa.hotspotSsid.orEmpty() } else cur.detailText,
                         isStreaming = if (active) aa.streaming else cur.isStreaming,
+                        wirelessTakingTooLong = if (active && (aa.streaming || activeFallback)) false else cur.wirelessTakingTooLong,
+                        wifiDirectFallbackNotice = if (active) fallbackMsg else cur.wifiDirectFallbackNotice,
+                        showHotspotFallbackActions = if (active) activeFallback else cur.showHotspotFallbackActions,
                         errorMessage = if (active) aa.errorMessage else cur.errorMessage
+                    )
+                }
+                if (activeFallback) {
+                    handleWifiDirectFallbackTriggered(
+                        fallbackMsg ?: HeadunitHotspotController.WIFI_DIRECT_FALLBACK_MESSAGE
                     )
                 }
             }
@@ -311,6 +420,30 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
         }
         runCatching { appContext.startActivity(homeIntent) }
+    }
+
+    private fun handleAndroidAutoOemExit() {
+        scope.launch {
+            aaExitedToHome = true
+            aaExitedAtMs = android.os.SystemClock.elapsedRealtime()
+            launchHeadunitHomeScreen()
+        }
+    }
+
+    fun onUiResumed() {
+        refreshHardwareInventory()
+        if (aaExitedToHome &&
+            !userStoppedSession &&
+            _uiState.value.activeMode == ProjectionMode.ANDROID_AUTO &&
+            android.os.SystemClock.elapsedRealtime() - aaExitedAtMs >= 500L
+        ) {
+            aaExitedToHome = false
+            if (!_uiState.value.isStreaming && !_uiState.value.androidAutoState.running) {
+                val transport = lastAaTransport ?: _uiState.value.settings.aaTransport
+                val usbDev = if (transport == AndroidAutoTransportMode.WIRED_USB) activeWiredUsbDevice else null
+                startAndroidAuto(transport, usbDev)
+            }
+        }
     }
 
     /**
@@ -406,6 +539,121 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         _uiState.update { it.copy(pendingCarPlayVpnRequest = 0) }
     }
 
+    fun consumePendingHotspotSettingsRedirect() {
+        _uiState.update { it.copy(pendingHotspotSettingsRedirect = 0) }
+    }
+
+    fun triggerManualHotspotFallback() {
+        when (_uiState.value.activeMode) {
+            ProjectionMode.ANDROID_AUTO -> {
+                if (activeAaTransport == AndroidAutoTransportMode.WIRELESS_NATIVE) {
+                    androidAutoAdapter.switchToHotspotFallback()
+                }
+            }
+            ProjectionMode.CARPLAY -> {
+                if (activeCarPlayTransport == CarPlayTransportMode.WIRELESS) {
+                    carPlayAdapter.switchToHotspotFallback()
+                }
+            }
+            null -> Unit
+        }
+    }
+
+    private fun startWirelessWaitTimers(isWifiDirectMode: Boolean) {
+        wirelessWaitJob?.cancel()
+        val gen = ++wirelessWaitGeneration
+        handledFallbackGeneration = -1
+        _uiState.update {
+            it.copy(
+                wirelessTakingTooLong = false,
+                wifiDirectFallbackNotice = null,
+                showHotspotFallbackActions = false,
+                pendingHotspotSettingsRedirect = 0
+            )
+        }
+        wirelessWaitJob = scope.launch {
+            delay(WIRELESS_TAKING_TIME_MS)
+            if (gen != wirelessWaitGeneration) return@launch
+            val state = _uiState.value
+            if (state.activeMode != null && !state.isStreaming && state.wifiDirectFallbackNotice == null) {
+                _uiState.update { it.copy(wirelessTakingTooLong = true) }
+            }
+            if (!isWifiDirectMode) return@launch
+
+            delay(WIRELESS_AUTO_FALLBACK_DELAY_MS - WIRELESS_TAKING_TIME_MS)
+            if (gen != wirelessWaitGeneration) return@launch
+            val afterWait = _uiState.value
+            val inActiveHandshake = when (afterWait.activeMode) {
+                ProjectionMode.CARPLAY -> afterWait.carPlayState.stageCode in setOf(
+                    CarPlayCoreStage.HANDSHAKING_IAP2,
+                    CarPlayCoreStage.HANDSHAKING_AIRPLAY,
+                    CarPlayCoreStage.STREAMING
+                )
+                ProjectionMode.ANDROID_AUTO -> afterWait.androidAutoState.stageCode in setOf(
+                    AndroidAutoCoreStage.VERSION_NEGOTIATION,
+                    AndroidAutoCoreStage.TLS_HANDSHAKE,
+                    AndroidAutoCoreStage.SERVICE_DISCOVERY,
+                    AndroidAutoCoreStage.CHANNEL_SETUP,
+                    AndroidAutoCoreStage.STREAMING
+                )
+                null -> true
+            }
+            if (afterWait.activeMode != null &&
+                !afterWait.isStreaming &&
+                afterWait.wifiDirectFallbackNotice == null &&
+                !inActiveHandshake
+            ) {
+                triggerManualHotspotFallback()
+            }
+        }
+    }
+
+    private fun clearWirelessWaitTimers() {
+        wirelessWaitJob?.cancel()
+        wirelessWaitJob = null
+        wirelessWaitGeneration += 1
+        handledFallbackGeneration = -1
+        _uiState.update {
+            it.copy(
+                wirelessTakingTooLong = false,
+                wifiDirectFallbackNotice = null,
+                showHotspotFallbackActions = false,
+                pendingHotspotSettingsRedirect = 0
+            )
+        }
+    }
+
+    private fun handleWifiDirectFallbackTriggered(message: String) {
+        val gen = wirelessWaitGeneration
+        if (handledFallbackGeneration == gen) return
+        handledFallbackGeneration = gen
+        wirelessWaitJob?.cancel()
+        scope.launch {
+            val enabled = withContext(Dispatchers.IO) {
+                HeadunitHotspotController.tryEnableSystemHotspot(appContext)
+            }
+            if (gen != wirelessWaitGeneration) return@launch
+            if (enabled) {
+                _uiState.update {
+                    it.copy(
+                        wirelessTakingTooLong = false,
+                        wifiDirectFallbackNotice = "$message · Headunit Hotspot enabled",
+                        showHotspotFallbackActions = true
+                    )
+                }
+            } else {
+                _uiState.update { cur ->
+                    cur.copy(
+                        wirelessTakingTooLong = false,
+                        wifiDirectFallbackNotice = message,
+                        showHotspotFallbackActions = true,
+                        pendingHotspotSettingsRedirect = cur.pendingHotspotSettingsRedirect + 1
+                    )
+                }
+            }
+        }
+    }
+
     fun importOemIcon(uri: Uri) {
         scope.launch(Dispatchers.IO) {
             val saved = runCatching {
@@ -486,9 +734,14 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     }
 
     fun startCarPlay(transportOverride: CarPlayTransportMode? = null, usbDevice: UsbDevice? = null) {
+        reconnectJob?.cancel()
+        userStoppedSession = false
+        aaExitedToHome = false
         androidAutoAdapter.stop()
         val settings = _uiState.value.settings
         val transport = transportOverride ?: settings.carPlayTransport
+        lastStartedMode = ProjectionMode.CARPLAY
+        lastCarPlayTransport = transport
         val config = settings.toCarPlayConfig(transport)
         activeCarPlayTransport = transport
         activeAaTransport = null
@@ -532,8 +785,13 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 errorMessage = null
             )
         }
+        if (transport == CarPlayTransportMode.WIRELESS) {
+            startWirelessWaitTimers(isWifiDirectMode = config.hotspotMode == CarPlayHotspotMode.WIFI_P2P)
+        } else {
+            clearWirelessWaitTimers()
+        }
         val result = carPlayAdapter.start(config) {
-            androidAutoAdapter.awaitStopped(1_500L)
+            androidAutoAdapter.awaitStopped(3_500L)
         }
         if (result.isSuccess) {
             OpenDriveService.start(appContext, "Apple CarPlay (${transport.displayLabel})")
@@ -555,9 +813,14 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         transportOverride: AndroidAutoTransportMode? = null,
         usbDevice: UsbDevice? = null
     ) {
+        reconnectJob?.cancel()
+        userStoppedSession = false
+        aaExitedToHome = false
         carPlayAdapter.stop()
         val settings = _uiState.value.settings
         val transport = transportOverride ?: settings.aaTransport
+        lastStartedMode = ProjectionMode.ANDROID_AUTO
+        lastAaTransport = transport
         val config = settings.toAndroidAutoConfig(transport)
         activeAaTransport = transport
         activeCarPlayTransport = null
@@ -588,7 +851,14 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
                 errorMessage = null
             )
         }
-        val result = androidAutoAdapter.start(config, usbDevice)
+        if (transport == AndroidAutoTransportMode.WIRELESS_NATIVE) {
+            startWirelessWaitTimers(isWifiDirectMode = config.hotspotMode == AndroidAutoHotspotMode.WIFI_P2P)
+        } else {
+            clearWirelessWaitTimers()
+        }
+        val result = androidAutoAdapter.start(config, usbDevice) {
+            carPlayAdapter.awaitStopped(3_500L)
+        }
         if (result.isSuccess) {
             OpenDriveService.start(appContext, "Android Auto ($label)")
         } else {
@@ -606,6 +876,11 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     }
 
     fun stopActiveSession() {
+        userStoppedSession = true
+        aaExitedToHome = false
+        reconnectJob?.cancel()
+        reconnectAttempt = 0
+        clearWirelessWaitTimers()
         activeCarPlayTransport = null
         activeAaTransport = null
         activeWiredUsbDevice = null
@@ -702,21 +977,37 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     fun handleUsbAttached(device: UsbDevice) {
         refreshHardwareInventory()
         val role = usbManager.classifyDevice(device)
+        if (role == DetectedUsbRole.UNKNOWN) return
         if (!usbManager.hasPermission(device)) {
-            usbManager.requestPermission(device)
+            val activeMode = _uiState.value.activeMode
+            val shouldRequest = _uiState.value.settings.autoConnectUsb ||
+                (role == DetectedUsbRole.MFI_CH341_BRIDGE && activeMode == ProjectionMode.CARPLAY) ||
+                (role == DetectedUsbRole.ANDROID_PHONE && activeMode == ProjectionMode.ANDROID_AUTO &&
+                    activeAaTransport == AndroidAutoTransportMode.WIRED_USB) ||
+                (role == DetectedUsbRole.APPLE_IPHONE && activeMode == ProjectionMode.CARPLAY &&
+                    activeCarPlayTransport == CarPlayTransportMode.WIRED)
+            if (shouldRequest) {
+                usbManager.requestPermission(device)
+            }
             return
         }
         handlePermittedUsbDevice(device, role)
     }
 
     fun handleUsbPermissionResult(device: UsbDevice, granted: Boolean) {
+        usbManager.clearPermissionCooldown(device.deviceId)
+        androidAutoAdapter.notifyUsbPermissionResult(device.deviceId)
         refreshHardwareInventory()
         if (!granted) return
         handlePermittedUsbDevice(device, usbManager.classifyDevice(device))
     }
 
     fun handleUsbDetached(device: UsbDevice) {
+        usbManager.clearPermissionCooldown(device.deviceId)
+        androidAutoAdapter.notifyUsbDetached(device.deviceId)
         refreshHardwareInventory()
+        val wasTrackedDevice = activeWiredUsbDevice?.deviceId == device.deviceId ||
+            activeSessionUsbDeviceId == device.deviceId
         if (activeWiredUsbDevice?.deviceId == device.deviceId) {
             activeWiredUsbDevice = null
         }
@@ -734,7 +1025,16 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
             }
         }
         val cur = _uiState.value
-        if (cur.isStreaming && activeSessionUsbDeviceId == device.deviceId) {
+        val activeWiredPhoneRemoved = cur.activeMode == ProjectionMode.ANDROID_AUTO &&
+            activeAaTransport == AndroidAutoTransportMode.WIRED_USB &&
+            role == DetectedUsbRole.ANDROID_PHONE &&
+            !cur.isStreaming &&
+            cur.androidAutoState.stageCode != AndroidAutoCoreStage.USB_AOA_SWITCHING
+        val activeWiredIphoneRemoved = cur.activeMode == ProjectionMode.CARPLAY &&
+            activeCarPlayTransport == CarPlayTransportMode.WIRED &&
+            role == DetectedUsbRole.APPLE_IPHONE &&
+            !cur.isStreaming
+        if ((cur.isStreaming && wasTrackedDevice) || activeWiredPhoneRemoved || activeWiredIphoneRemoved) {
             stopActiveSession()
             return
         }
@@ -889,10 +1189,130 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
         "${device.vendorId}:${device.productId}:${device.productName.orEmpty()}"
 
     private fun bringMainActivityToFront(context: Context) {
-        val intent = Intent(context.applicationContext, MainActivity::class.java).apply {
+        val appCtx = context.applicationContext
+        val intent = Intent(appCtx, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
         }
-        runCatching { context.applicationContext.startActivity(intent) }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || Settings.canDrawOverlays(appCtx)) {
+            runCatching { appCtx.startActivity(intent) }
+            return
+        }
+        // On Android 10+ without SYSTEM_ALERT_WINDOW, post a BAL-safe FullScreenIntent notification
+        val startedDirect = runCatching {
+            appCtx.startActivity(intent)
+            true
+        }.getOrDefault(false)
+        if (!startedDirect) {
+            postWakeNotification(appCtx, intent)
+        }
+    }
+
+    private fun postWakeNotification(context: Context, launchIntent: Intent) {
+        val mgr = context.getSystemService(NotificationManager::class.java) ?: return
+        val channelId = "opendrive_wake"
+        val channel = NotificationChannel(
+            channelId,
+            "OpenDrive Auto-Connect",
+            NotificationManager.IMPORTANCE_HIGH
+        )
+        mgr.createNotificationChannel(channel)
+        val pi = PendingIntent.getActivity(
+            context,
+            2002,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(context, channelId)
+            .setContentTitle("OpenDrive")
+            .setContentText("Device connected — tap to open projection")
+            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setContentIntent(pi)
+            .setFullScreenIntent(pi, true)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .build()
+        runCatching { mgr.notify(2002, notif) }
+    }
+
+    private fun registerBluetoothStateListener() {
+        val filter = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(bluetoothOnReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                @Suppress("UnspecifiedRegisterReceiverFlag")
+                appContext.registerReceiver(bluetoothOnReceiver, filter)
+            }
+        }
+    }
+
+    private fun isRetryableAaFailure(error: String?): Boolean {
+        if (error.isNullOrBlank()) return true
+        val lower = error.lowercase()
+        if (lower.contains("missing") || lower.contains("not configured") || lower.contains("certificate")) {
+            return false
+        }
+        return true
+    }
+
+    private fun scheduleBoundedReconnect(immediate: Boolean = false) {
+        if (userStoppedSession) return
+        val mode = lastStartedMode ?: return
+        if (!immediate && reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) return
+        reconnectJob?.cancel()
+        val attempt = if (immediate) 0 else reconnectAttempt++
+        val delayMs = if (immediate) 500L else (BASE_RECONNECT_DELAY_MS * (1L shl attempt))
+        reconnectJob = scope.launch {
+            delay(delayMs)
+            if (userStoppedSession || _uiState.value.isStreaming) return@launch
+            when (mode) {
+                ProjectionMode.CARPLAY -> {
+                    val t = lastCarPlayTransport ?: _uiState.value.settings.carPlayTransport
+                    if (t == CarPlayTransportMode.WIRELESS) startCarPlay(t)
+                }
+                ProjectionMode.ANDROID_AUTO -> {
+                    val t = lastAaTransport ?: _uiState.value.settings.aaTransport
+                    if (t == AndroidAutoTransportMode.WIRELESS_NATIVE) startAndroidAuto(t)
+                }
+            }
+        }
+    }
+
+    fun onSystemWakeFromSleep(context: Context) {
+        if (userStoppedSession) return
+        val active = _uiState.value.activeMode
+        if (active != null && !_uiState.value.isStreaming) {
+            scheduleBoundedReconnect(immediate = true)
+        } else if (active == null && _uiState.value.settings.autoOpenPreviousDevice) {
+            tryAutoOpenRememberedDeviceOnLaunch(context.applicationContext)
+        }
+    }
+
+    fun onLinkLossShutdown() {
+        if (_uiState.value.activeMode != null) {
+            stopActiveSession()
+        }
+    }
+
+    fun onWifiRadioDisabled() {
+        // Leave wired USB sessions untouched; log/tear down wireless station dependencies gracefully
+        val active = _uiState.value.activeMode ?: return
+        val isWireless = when (active) {
+            ProjectionMode.CARPLAY -> activeCarPlayTransport == CarPlayTransportMode.WIRELESS
+            ProjectionMode.ANDROID_AUTO -> activeAaTransport == AndroidAutoTransportMode.WIRELESS_NATIVE
+        }
+        if (isWireless && !_uiState.value.isStreaming) {
+            OpenDriveService.stop(appContext)
+        }
+    }
+
+    fun onWifiRadioEnabled(context: Context) {
+        if (userStoppedSession) return
+        if (_uiState.value.activeMode != null && !_uiState.value.isStreaming) {
+            scheduleBoundedReconnect(immediate = true)
+        } else if (_uiState.value.activeMode == null && _uiState.value.settings.autoOpenPreviousDevice) {
+            tryAutoOpenRememberedDeviceOnLaunch(context.applicationContext)
+        }
     }
 
     private fun refreshTelemetry() {
@@ -1109,6 +1529,10 @@ class OpenDriveSessionCoordinator private constructor(context: Context) {
     }
 
     companion object {
+        private const val WIRELESS_TAKING_TIME_MS = 8_000L
+        private const val WIRELESS_AUTO_FALLBACK_DELAY_MS = 25_000L
+        private const val BASE_RECONNECT_DELAY_MS = 2_000L
+        private const val MAX_RECONNECT_ATTEMPTS = 5
         @Volatile private var instance: OpenDriveSessionCoordinator? = null
 
         fun get(context: Context): OpenDriveSessionCoordinator {

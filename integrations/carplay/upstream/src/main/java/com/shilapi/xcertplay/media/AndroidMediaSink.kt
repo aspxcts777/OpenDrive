@@ -58,10 +58,12 @@ class AndroidMediaSink(
     @Volatile private var latestSurface: Surface? = surface
     @Volatile private var screenStreamActiveChanged = onScreenStreamActiveChanged
     private val surfaces = ConcurrentHashMap<Int, Surface>()
+    private val videoOutputAttachmentCount = ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
     private val videoDecoders = ConcurrentHashMap<Int, VideoDecoder>()
     private val audioRenderers = ConcurrentHashMap<Int, AudioRenderer>()
     private val microphoneUplinks = ConcurrentHashMap<Int, MicrophoneUplink>()
     private val videoRecoveryHandlers = ConcurrentHashMap<Int, () -> Boolean>()
+    private val videoRenderedHandlers = ConcurrentHashMap<Int, () -> Unit>()
     private val pendingVideoCodec = ConcurrentHashMap<Int, VideoCodec>()
     private val videoConfigs = ConcurrentHashMap<Int, Pair<VideoCodec, ByteArray>>()
     private val previewLock = Any()
@@ -73,6 +75,7 @@ class AndroidMediaSink(
 
     fun setSurface(type: Int, surface: Surface) {
         surfaces[type] = surface
+        videoOutputAttachmentCount.computeIfAbsent(type) { java.util.concurrent.atomic.AtomicLong() }.incrementAndGet()
         if (type == STREAM_TYPE_MAIN_SCREEN) latestSurface = surface
         if (!forwarded(type)) {
             videoDecoders[type]?.setSurface(surface)
@@ -114,6 +117,17 @@ class AndroidMediaSink(
         mediaMetricsMonitor = monitor
         videoDecoders.values.forEach { it.setMediaMetricsMonitor(monitor) }
         audioRenderers.values.forEach { it.setMediaMetricsMonitor(monitor) }
+    }
+
+    override fun hasVideoOutput(type: Int): Boolean =
+        surfaces.containsKey(type) || (type == STREAM_TYPE_MAIN_SCREEN && latestSurface != null)
+
+    override fun videoOutputAttachments(type: Int): Long =
+        videoOutputAttachmentCount[type]?.get() ?: 0L
+
+    override fun setVideoRenderedHandler(type: Int, handler: (() -> Unit)?) {
+        if (handler == null) videoRenderedHandlers.remove(type)
+        else videoRenderedHandlers[type] = handler
     }
 
     override fun onVideoRecoveryHandler(type: Int, requestKeyFrame: (() -> Boolean)?) {
@@ -217,6 +231,7 @@ class AndroidMediaSink(
                 mediaMetricsMonitor,
                 requestKeyFrame = { videoRecoveryHandlers[type]?.invoke() ?: false },
                 midStream = midStream,
+                onFirstFrameRendered = { videoRenderedHandlers[type]?.invoke() },
             )
         }
 
@@ -342,6 +357,7 @@ private class VideoDecoder(
     private val requestKeyFrame: () -> Boolean,
     /** Joining a running stream: the next random access picture may be a GOP away, or never on a static screen. */
     midStream: Boolean = false,
+    private val onFirstFrameRendered: (() -> Unit)? = null,
 ) : Closeable {
     private val queue = VideoWorkQueue<VideoJob>(8) { job ->
         if (job is VideoJob.Frame) job.accessUnit.close()
@@ -412,6 +428,9 @@ private class VideoDecoder(
         running = false
         queue.close()
         thread.interrupt()
+        if (Thread.currentThread() !== thread) {
+            runCatching { thread.join(300L) }
+        }
     }
 
     /** The worker blocks instead of polling, so a Surface change must interrupt its wait. */
@@ -441,7 +460,7 @@ private class VideoDecoder(
                         check(System.nanoTime() - pendingSinceNs < INPUT_STALL_NS) {
                             "Video decoder input stalled; waiting for a new random access frame"
                         }
-                        Thread.sleep(2)
+                        Thread.sleep(1)
                         continue
                     }
                     if (heldFrame != null && outputSurface == null) {
@@ -545,6 +564,7 @@ private class VideoDecoder(
             if (parameters.colorRange != -1) setInteger(MediaFormat.KEY_COLOR_RANGE, parameters.colorRange)
             if (parameters.colorTransfer != -1) setInteger(MediaFormat.KEY_COLOR_TRANSFER, parameters.colorTransfer)
             setInteger(MediaFormat.KEY_PRIORITY, 0)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
         }
         val next = createDecoder(mime)
         try {
@@ -709,6 +729,7 @@ private class VideoDecoder(
                     if (render && !renderedFrameLogged) {
                         renderedFrameLogged = true
                         Log.i(TAG, "video decoder rendered first frame bytes=${info.size}")
+                        onFirstFrameRendered?.invoke()
                     }
                     if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) return
                 }

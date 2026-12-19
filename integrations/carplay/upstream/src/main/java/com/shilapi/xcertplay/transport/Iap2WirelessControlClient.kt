@@ -7,6 +7,7 @@ import com.shilapi.xcertplay.iap2.message.Iap2WirelessSessionParameters
 import com.shilapi.xcertplay.iap2.session.Iap2Session
 import com.shilapi.xcertplay.iap2.wire.Iap2Frame
 import com.shilapi.xcertplay.mfi.Iap2MfiAuthenticationClient
+import kotlin.math.min
 
 /**
  * The wireless LIVI control sequence after a CSM channel is ready:
@@ -23,24 +24,30 @@ class Iap2WirelessControlClient(
     fun run(
         identification: Iap2IdentificationConfig,
         endpoint: Iap2WirelessCarPlayEndpoint,
-        bringUpTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        bringUpTimeoutMillis: Long = timeoutMillis,
         locationProvider: Iap2LocationProvider? = null,
         vehicleStatusProvider: VehicleStatusProvider? = null,
         onReady: () -> Unit = {},
         onStopped: () -> Unit = {},
+        beforeStartSession: () -> Unit = {},
+        onStartSessionSent: (Iap2StartSessionSent) -> Unit = {},
         onIncoming: (Iap2Frame) -> Unit = {},
+        keepAliveAfterDeadline: () -> Boolean = { false },
         onProgress: (String) -> Unit = {},
     ): Iap2WirelessControlResult {
         require(identification.wireless != null) {
             "Wireless control requires an Iap2IdentificationConfig with wireless transport"
         }
+        val effectiveTimeout = if (timeoutMillis != DEFAULT_TIMEOUT_MILLIS) timeoutMillis else bringUpTimeoutMillis
         require(
-            bringUpTimeoutMillis == NO_TIMEOUT_MILLIS ||
-                bringUpTimeoutMillis in 1..MAX_TIMEOUT_MILLIS,
+            effectiveTimeout == NO_TIMEOUT_MILLIS ||
+                effectiveTimeout in 1..MAX_TIMEOUT_MILLIS,
         ) {
-            "bringUpTimeoutMillis must be in 1..$MAX_TIMEOUT_MILLIS or NO_TIMEOUT_MILLIS"
+            "timeoutMillis must be in 1..$MAX_TIMEOUT_MILLIS or NO_TIMEOUT_MILLIS"
         }
 
+        val deadline = WirelessControlDeadline(effectiveTimeout)
         val vehicleReporter = Iap2VehicleStatusReporter(vehicleStatusProvider,
             Iap2VehicleStatus.capabilities(vehicleStatusProvider?.awaitSnapshot(2_000)))
         val locationComponents = locationProvider?.supportedComponents().orEmpty()
@@ -50,27 +57,26 @@ class Iap2WirelessControlClient(
             gpsLocationEnabled = locationComponents.any { it == 1 || it == 2 },
             vehicleSpeedEnabled = 4 in locationComponents,
         )
-        val bringUpDeadlineNanos = if (bringUpTimeoutMillis == NO_TIMEOUT_MILLIS) {
-            Long.MAX_VALUE
-        } else {
-            deadlineAfter(bringUpTimeoutMillis)
-        }
         Iap2IdentificationClient(session).identify(
             controlIdentification,
-            requireRemaining(bringUpDeadlineNanos),
+            deadline.requireRemaining(),
         )
         onProgress("iap2 identification accepted")
         var stage = Iap2WirelessControlStage.IDENTIFIED
 
-        mfi.run(session, requireRemaining(bringUpDeadlineNanos), onProgress)
+        mfi.run(session, deadline.requireRemaining(), onProgress)
         stage = Iap2WirelessControlStage.AUTHENTICATED
         onProgress("iap2 authentication accepted")
 
         for (subscription in Iap2WiredControlClient.subscriptions()) {
-            sendDuringBringUp(subscription, bringUpDeadlineNanos)
+            session.send(subscription, deadline.requireRemaining())
         }
         stage = Iap2WirelessControlStage.SUBSCRIBED
         onProgress("iap2 subscriptions sent")
+
+        fun sendControl(frame: Iap2Frame) {
+            session.send(frame, deadline.requireRemaining(keepAliveAfterDeadline))
+        }
 
         var forwardedFrames = 0
         var wifiConfigurationsSent = 0
@@ -84,12 +90,12 @@ class Iap2WirelessControlClient(
         var locationSentLogged = false
         var hidStarted = false
         try {
-            sendDuringBringUp(
+            session.send(
                 Iap2HidMessages.startMediaPlaybackRemote(
                     identification.hidVendorIdentifier,
                     identification.hidProductIdentifier,
                 ),
-                bringUpDeadlineNanos,
+                deadline.requireRemaining(),
             )
             hidStarted = true
             onProgress("iap2 tx=0x6800 start media playback remote")
@@ -109,7 +115,20 @@ class Iap2WirelessControlClient(
                 } else {
                     CONTROL_POLL_INTERVAL_MILLIS
                 }
-                val incoming = session.recv(vehicleReporter.pollTimeout(pollTimeout))
+                val remainingBudget = deadline.remainingMillis(keepAliveAfterDeadline)
+                if (remainingBudget == 0L) {
+                    return Iap2WirelessControlResult(
+                        Iap2WirelessControlTerminal.TIMED_OUT,
+                        stage,
+                        forwardedFrames,
+                        wifiConfigurationsSent,
+                        carPlayStartSessionsSent,
+                        transportNotificationSeen,
+                        postTransportWiFiConfigurationsSent,
+                        wirelessCarPlayAvailableSeen,
+                    )
+                }
+                val incoming = session.recv(minOf(vehicleReporter.pollTimeout(pollTimeout), remainingBudget))
                 if (incoming == null) {
                     if (session.isClosed) {
                         return Iap2WirelessControlResult(
@@ -167,7 +186,9 @@ class Iap2WirelessControlClient(
 
                     CARPLAY_AVAILABILITY -> {
                         onProgress("iap2 rx=0x4300 carplay-availability")
-                        sendDuringControl(carPlayStartSession(endpoint))
+                        beforeStartSession()
+                        sendControl(carPlayStartSession(endpoint))
+                        onStartSessionSent(Iap2StartSessionSent(System.nanoTime()))
                         stage = later(stage, Iap2WirelessControlStage.CARPLAY_START_SENT)
                         carPlayStartSessionsSent++
                         onProgress("iap2 tx=0x4301 carplay-start-session")
@@ -375,6 +396,7 @@ class Iap2WirelessCarPlayEndpoint(
     val deviceIdentifier: String,
     val publicKey: String,
     val sourceVersion: String,
+    val accessPointBssid: ByteArray? = null,
 ) {
     val ipAddresses: List<String> = ipAddresses.toList()
 
@@ -410,7 +432,7 @@ enum class Iap2WirelessControlStage {
     POST_TRANSPORT_WIFI_CONFIG_SENT,
 }
 
-enum class Iap2WirelessControlTerminal { CHANNEL_CLOSED }
+enum class Iap2WirelessControlTerminal { CHANNEL_CLOSED, TIMED_OUT }
 
 /** End state of the control loop only; it is not evidence of a live Wi-Fi or AirPlay session. */
 data class Iap2WirelessControlResult(
@@ -423,3 +445,47 @@ data class Iap2WirelessControlResult(
     val postTransportWiFiConfigurationsSent: Int,
     val wirelessCarPlayAvailableSeen: Boolean,
 )
+
+data class Iap2StartSessionSent(val sentAtNanos: Long)
+
+internal fun sendStartSession(
+    endpoint: Iap2WirelessCarPlayEndpoint,
+    send: (Iap2Frame) -> Unit,
+    onSent: (Iap2StartSessionSent) -> Unit,
+) {
+    send(Iap2WirelessControlClient.carPlayStartSession(endpoint))
+    onSent(Iap2StartSessionSent(System.nanoTime()))
+}
+
+/** A bounded bring-up deadline that a proven live session can extend for ongoing control updates. */
+internal class WirelessControlDeadline(timeoutMillis: Long, private val nowNanos: () -> Long = System::nanoTime) {
+    private var extendedForLiveSession = false
+    private val deadlineNanos = if (timeoutMillis == Iap2WirelessControlClient.NO_TIMEOUT_MILLIS) {
+        Long.MAX_VALUE
+    } else {
+        val now = nowNanos()
+        val delta = timeoutMillis * NANOS_PER_MILLISECOND
+        if (now > Long.MAX_VALUE - delta) Long.MAX_VALUE else now + delta
+    }
+
+    fun remainingMillis(keepAlive: () -> Boolean = { false }): Long {
+        if (extendedForLiveSession) return if (keepAlive()) MAX_POLL_MILLIS else 0L
+        if (deadlineNanos == Long.MAX_VALUE) return MAX_POLL_MILLIS
+        val remaining = deadlineNanos - nowNanos()
+        if (remaining <= 0) {
+            if (!keepAlive()) return 0L
+            extendedForLiveSession = true
+            return MAX_POLL_MILLIS
+        }
+        return min(MAX_POLL_MILLIS, (remaining + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND)
+    }
+
+    fun requireRemaining(keepAlive: () -> Boolean = { false }): Long = remainingMillis(keepAlive).also {
+        if (it == 0L) throw IphoneUsbException.TimedOut("Timed out during wireless iAP2 control bring-up")
+    }
+
+    private companion object {
+        const val NANOS_PER_MILLISECOND = 1_000_000L
+        const val MAX_POLL_MILLIS = 5 * 60 * 1_000L
+    }
+}

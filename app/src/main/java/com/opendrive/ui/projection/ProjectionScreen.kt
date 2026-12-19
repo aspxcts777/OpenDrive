@@ -36,7 +36,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.opendrive.androidauto.AndroidAutoHotspotMode
+import com.opendrive.carplay.CarPlayHotspotMode
 import com.opendrive.session.OpenDriveUiState
+import com.opendrive.wireless.HeadunitHotspotController
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -68,6 +71,9 @@ fun ProjectionScreen(
     onCancelTouch: () -> Unit,
     onRecoverSession: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenWifiSettings: () -> Unit = {},
+    onOpenHotspotSettings: () -> Unit = {},
+    onSwitchToLocalHotspot: () -> Unit = {},
     onExit: () -> Unit
 ) {
     val density = LocalDensity.current.density
@@ -99,9 +105,6 @@ fun ProjectionScreen(
         }
         AndroidView(
             modifier = surfaceModifier,
-            update = { view ->
-                view.requestLayout()
-            },
             factory = { ctx ->
                 var gestureSequenceActive = false
                 var gestureTracking = false
@@ -212,8 +215,16 @@ fun ProjectionScreen(
                     )
                 }
 
+                val headingText = if (
+                    uiState.wifiDirectFallbackNotice != null &&
+                    uiState.connectionStatus == uiState.wifiDirectFallbackNotice
+                ) {
+                    "Connect via Local Hotspot"
+                } else {
+                    uiState.connectionStatus
+                }
                 Text(
-                    text = uiState.connectionStatus,
+                    text = headingText,
                     color = Color.White,
                     fontSize = 22.sp,
                     fontWeight = FontWeight.Bold,
@@ -236,6 +247,77 @@ fun ProjectionScreen(
                         fontSize = 13.sp,
                         textAlign = TextAlign.Center
                     )
+                }
+
+                when {
+                    uiState.wifiDirectFallbackNotice != null -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF451A03).copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .border(1.dp, Color(0xFFF59E0B).copy(alpha = 0.55f), RoundedCornerShape(12.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = uiState.wifiDirectFallbackNotice,
+                                    color = Color(0xFFFDE68A),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center
+                                )
+                                Button(
+                                    onClick = onOpenHotspotSettings,
+                                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFD97706))
+                                ) {
+                                    Text("Open Hotspot Settings", color = Color.White, fontSize = 12.sp)
+                                }
+                            }
+                        }
+                    }
+
+                    uiState.wirelessTakingTooLong -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xFF1E293B).copy(alpha = 0.85f),
+                            modifier = Modifier
+                                .border(1.dp, mode.accentColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = HeadunitHotspotController.TAKING_TIME_HINT,
+                                    color = Color(0xFFE2E8F0),
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    textAlign = TextAlign.Center
+                                )
+                                val isWifiDirectActive = when (mode) {
+                                    ProjectionMode.CARPLAY -> uiState.settings.carPlayHotspotMode == CarPlayHotspotMode.WIFI_P2P
+                                    ProjectionMode.ANDROID_AUTO -> uiState.settings.aaHotspotMode == AndroidAutoHotspotMode.WIFI_P2P
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    Button(
+                                        onClick = onOpenWifiSettings,
+                                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF334155))
+                                    ) {
+                                        Text("Open Wi-Fi Settings", color = Color.White, fontSize = 12.sp)
+                                    }
+                                    if (isWifiDirectActive) {
+                                        OutlinedButton(onClick = onSwitchToLocalHotspot) {
+                                            Text("Use Local Hotspot", color = Color.White, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Text(

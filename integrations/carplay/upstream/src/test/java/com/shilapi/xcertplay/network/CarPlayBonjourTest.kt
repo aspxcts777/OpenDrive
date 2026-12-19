@@ -4,9 +4,25 @@ import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class CarPlayBonjourTest {
+    @Test fun discoveryDiagnosticsKeepOutcomeWithoutPhoneIdentifiers() {
+        val endpoint = CarPlayBonjourEndpoint("Private phone", "192.168.43.25", 7000, "AA:BB:CC:DD:EE:FF")
+        assertEquals("control resolved family=IPv4 port=7000", CarPlayBonjourEvent.Resolved(endpoint).diagnosticSummary())
+        assertEquals("control probe attempts=2 status=200 error=none",
+            CarPlayBonjourEvent.Probed(endpoint, 2, "HTTP/1.1 200 Private phone", null).diagnosticSummary())
+        val failed = CarPlayBonjourEvent.Probed(endpoint, 3, null, java.io.IOException("Private phone 192.168.43.25"))
+            .diagnosticSummary()
+        assertEquals("control probe attempts=3 status=none error=IOException", failed)
+        assertFalse(failed.contains("Private phone"))
+        assertEquals("control probe stage=TCP_CONNECTED attempt=2 family=IPv6",
+            CarPlayBonjourEvent.ProbeProgress(CarPlayBonjourEvent.ProbeProgress.Stage.TCP_CONNECTED, 2, true).diagnosticSummary())
+        assertEquals("control probe failed after=REQUEST_SENT attempt=1 failureClass=SocketTimeoutException",
+            CarPlayBonjourEvent.ProbeFailed(CarPlayBonjourEvent.ProbeProgress.Stage.REQUEST_SENT, 1,
+                java.net.SocketTimeoutException("Private phone secret")).diagnosticSummary())
+    }
     private val config = AirPlayConfig(
         deviceName = "xcertplay",
         deviceId = "02:00:00:00:00:02",
@@ -22,11 +38,11 @@ class CarPlayBonjourTest {
     )
 
     @Test
-    fun airPlayTxtRecordsMatchLivi() {
+    fun airPlayTxtRecordsMatchCurrentReceiverCapabilities() {
         assertEquals(
             linkedMapOf(
                 "deviceid" to "02:00:00:00:00:02",
-                "features" to "0x44540380,0x61",
+                "features" to "0x5653aee2,0x61",
                 "flags" to "0x4",
                 "model" to "LIVI",
                 "srcvers" to "366.0",
@@ -38,13 +54,24 @@ class CarPlayBonjourTest {
         )
     }
 
+    @Test fun discoveryFeaturesAgreeWithInfoForAudioEnabledAndDisabled() {
+        for (disabled in listOf(false, true)) {
+            val receiver = config.copy(disableAudioOutput = disabled)
+            val parts = CarPlayBonjourProtocol.airPlayTxtRecords(receiver, identity).getValue("features")
+                .split(',').map { it.removePrefix("0x").toLong(16) }
+            val decoded = parts[0] or ((parts.getOrElse(1) { 0L }) shl 32)
+            assertEquals(com.shilapi.xcertplay.airplay.AirPlayInfoPlist.build(receiver)["features"], decoded)
+        }
+        assertEquals("0xffffffff", CarPlayBonjourProtocol.featuresTxt(0xffffffffL))
+    }
+
     @Test
     fun connectProbeRequestMatchesExactRequestLineAndHeaders() {
         assertEquals(
             "GET /ctrl-int/1/connect HTTP/1.1\r\n" +
                 "Host: [fe80::1]:7000\r\n" +
                 "User-Agent: AirPlay/366.0\r\n" +
-                "AirPlay-Receiver-Device-ID: 2199023255554\r\n" +
+                "AirPlay-Receiver-Device-ID: 020000000002\r\n" +
                 "Connection: close\r\n" +
                 "\r\n",
             CarPlayBonjourProtocol.connectProbeRequest(
@@ -55,35 +82,4 @@ class CarPlayBonjourTest {
             ),
         )
     }
-
-    @Test
-    fun connectProbeRequestConvertsAlphabeticHexDeviceIdToDecimal() {
-        assertEquals(
-            "244837814094590",
-            receiverDeviceIdHeader("de:ad:be:ef:ca:fe"),
-        )
-    }
-
-    @Test
-    fun connectProbeRequestConvertsMaximumDeviceIdAsUnsigned48BitValue() {
-        assertEquals(
-            "281474976710655",
-            receiverDeviceIdHeader("ff:ff:ff:ff:ff:ff"),
-        )
-    }
-
-    @Test
-    fun connectProbeRequestAcceptsDeviceIdWithoutColons() {
-        assertEquals("244837814094590", receiverDeviceIdHeader("deadbeefcafe"))
-    }
-
-    private fun receiverDeviceIdHeader(deviceId: String): String =
-        CarPlayBonjourProtocol.connectProbeRequest(
-            host = "192.168.1.1",
-            port = 7000,
-            sourceVersion = "366.0",
-            deviceId = deviceId,
-        ).split("\r\n")
-            .single { it.startsWith("AirPlay-Receiver-Device-ID: ") }
-            .substringAfter(": ")
 }

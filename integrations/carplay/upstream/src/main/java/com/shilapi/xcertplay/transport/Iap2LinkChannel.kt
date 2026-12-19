@@ -388,7 +388,7 @@ class Iap2LinkChannel private constructor(
 
     companion object {
         private const val RECEIVE_CHUNK_BYTES = 8_192
-        private const val RECEIVE_POLL_MILLIS = 100L
+        private const val RECEIVE_POLL_MILLIS = 8L
         private const val MINIMUM_RECEIVE_POLL_MILLIS = 1L
         private const val CLOSE_JOIN_MILLIS = 1_000L
         private const val NANOS_PER_MILLISECOND = 1_000_000L

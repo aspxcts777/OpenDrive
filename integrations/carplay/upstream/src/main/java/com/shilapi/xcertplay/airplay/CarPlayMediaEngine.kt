@@ -14,6 +14,9 @@ import java.util.concurrent.ConcurrentHashMap
 interface MediaSink {
     fun onVideoCodec(type: Int, codec: VideoCodec) {}
     fun onVideoRecoveryHandler(type: Int, requestKeyFrame: (() -> Boolean)?) {}
+    fun setVideoRenderedHandler(type: Int, handler: (() -> Unit)?) {}
+    fun hasVideoOutput(type: Int): Boolean = false
+    fun videoOutputAttachments(type: Int): Long = 0L
     fun onVideoConfig(type: Int, codecData: ByteArray) {}
     fun onVideoFrame(type: Int, accessUnit: VideoAccessUnit) { accessUnit.close() }
     fun onScreenStreamActive(type: Int, active: Boolean) {}
@@ -63,6 +66,9 @@ class CarPlayMediaEngine(
     private val pendingIapTunnels = ConcurrentHashMap<AirPlaySession, PendingIapTunnel>()
     @Volatile private var iapTunnelHandler: ((BlockingDuplexByteStream) -> Boolean)? = null
 
+    override fun hasMainScreenOutput(): Boolean = sink.hasVideoOutput(STREAM_TYPE_MAIN_SCREEN)
+    override fun mainScreenOutputAttachments(): Long = sink.videoOutputAttachments(STREAM_TYPE_MAIN_SCREEN)
+
     override fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {
         iapTunnelHandler = handler
     }
@@ -81,6 +87,9 @@ class CarPlayMediaEngine(
         else (stream["uuid"] as? String)?.takeIf { it.isNotEmpty() }?.let(::screenKeyFrameCommand)
         if (keyFrameCommand != null) {
             sink.onVideoRecoveryHandler(type) { session.sendCommand(keyFrameCommand) }
+        }
+        if (type == STREAM_TYPE_MAIN_SCREEN) {
+            sink.setVideoRenderedHandler(type) { session.videoFrameRendered() }
         }
         val port = screen.listen(
             object : ScreenStream.Listener {
@@ -105,6 +114,9 @@ class CarPlayMediaEngine(
                         firstFrameLogged = true
                         session.logDebug("airplay screen first frame type=$type codec=$streamCodec bytes=${accessUnit.size}")
                     }
+                    if (type == STREAM_TYPE_MAIN_SCREEN && accessUnit.size > 0) {
+                        session.noteMainVideoReceived()
+                    }
                     sink.onVideoFrame(type, accessUnit)
                 }
                 override fun onClosed(cause: Throwable?) {
@@ -114,6 +126,7 @@ class CarPlayMediaEngine(
                     )
                     if (streams.remove(streamKey, screen)) {
                         sink.onVideoRecoveryHandler(type, null)
+                        if (type == STREAM_TYPE_MAIN_SCREEN) sink.setVideoRenderedHandler(type, null)
                         sink.onScreenStreamActive(type, false)
                     }
                     session.close()
@@ -163,8 +176,10 @@ class CarPlayMediaEngine(
                     sink.onAudioStarted(type, format, firstSample)
                 }
 
-                override fun onRtp(rtp: ByteArray, sample: Int) =
+                override fun onRtp(rtp: ByteArray, sample: Int) {
+                    session.noteAudioReceived()
                     sink.onAudioRtp(type, format, rtp, sample)
+                }
 
                 override fun onPacket(
                     wire: ByteArray,

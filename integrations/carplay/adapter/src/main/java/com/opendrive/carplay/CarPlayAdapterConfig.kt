@@ -61,7 +61,8 @@ data class CarPlayAdapterConfig(
     val manufacturer: String = "OpenDrive",
     val model: String = "OpenDrive Receiver",
     val oemLabel: String = "OpenDrive",
-    val oemIconPath: String = ""
+    val oemIconPath: String = "",
+    val targetBluetoothAddress: String = ""
 ) {
     fun hasLocalPkcsCredentials(): Boolean =
         localMfiCertificateUri.isNotBlank() && localMfiPrivateKeyUri.isNotBlank()
@@ -100,5 +101,8 @@ data class CarPlayAdapterState(
     val peerName: String? = null,
     val streamWidth: Int = 1920,
     val streamHeight: Int = 1080,
-    val errorMessage: String? = null
+    val wifiDirectFallbackRequired: Boolean = false,
+    val wifiDirectFallbackMessage: String? = null,
+    val errorMessage: String? = null,
+    val retryableError: Boolean = true
 )

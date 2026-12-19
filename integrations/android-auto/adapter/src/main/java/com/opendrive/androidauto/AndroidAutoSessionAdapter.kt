@@ -16,6 +16,7 @@ import com.andrerinas.openheadunit.connection.projection.SocketProjectionConnect
 import com.andrerinas.openheadunit.connection.projection.StandardUsbProjectionConnection
 import com.andrerinas.openheadunit.connection.usb.UsbAccessoryMode
 import com.andrerinas.openheadunit.connection.usb.UsbDeviceCompat
+import com.andrerinas.openheadunit.connection.usb.UsbPermissionThrottle
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -35,6 +36,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class AndroidAutoSessionAdapter(
     context: Context,
+    private val onOemHomeRequested: () -> Unit = {},
     private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
     private val onStageChanged: (stageCode: Int, detail: String, error: String?) -> Unit = { _, _, _ -> }
 ) {
@@ -60,8 +62,24 @@ class AndroidAutoSessionAdapter(
     @Volatile private var resolvedWidth: Int = 1280
     @Volatile private var resolvedHeight: Int = 720
     private val lastAoaSwitchAtMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
+    private val lastPermissionPromptAtMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
 
-    fun start(config: AndroidAutoAdapterConfig, usbDevice: UsbDevice? = null): Result<Unit> {
+    fun notifyUsbPermissionResult(deviceId: Int) {
+        lastPermissionPromptAtMs.remove(deviceId)
+        UsbPermissionThrottle.clear(deviceId)
+    }
+
+    fun notifyUsbDetached(deviceId: Int) {
+        lastAoaSwitchAtMs.remove(deviceId)
+        lastPermissionPromptAtMs.remove(deviceId)
+        UsbPermissionThrottle.clear(deviceId)
+    }
+
+    fun start(
+        config: AndroidAutoAdapterConfig,
+        usbDevice: UsbDevice? = null,
+        beforeStartWait: (() -> Unit)? = null
+    ): Result<Unit> {
         val generation: Int
         val oldJob: Job?
         val oldRunner: AndroidAutoProtocolRunner?
@@ -76,36 +94,35 @@ class AndroidAutoSessionAdapter(
             wirelessManager = null
             activeConfig = config
             oldJob?.cancel()
-            oldRunner?.close()
-            oldWireless?.close()
             val resolved = resolveDisplayConfig(config)
             resolvedWidth = resolved.width
             resolvedHeight = resolved.height
             _state.update {
                 it.copy(
+                    running = true,
+                    streaming = false,
+                    stageCode = AndroidAutoCoreStage.WAITING_FOR_TRANSPORT,
+                    statusText = if (oldRunner != null || oldWireless != null) {
+                        "Reconnecting Android Auto..."
+                    } else {
+                        "Starting Android Auto..."
+                    },
+                    detail = "${resolved.width}x${resolved.height}@${config.fps} · ${config.transport.name}",
                     videoWidth = resolved.width,
-                    videoHeight = resolved.height
+                    videoHeight = resolved.height,
+                    wifiDirectFallbackRequired = false,
+                    wifiDirectFallbackMessage = null,
+                    errorMessage = null
                 )
             }
-            updateState(
-                running = true,
-                streaming = false,
-                stageCode = AndroidAutoCoreStage.WAITING_FOR_TRANSPORT,
-                statusText = if (oldRunner != null || oldWireless != null) {
-                    "Reconnecting Android Auto..."
-                } else {
-                    "Starting Android Auto..."
-                },
-                detail = "${resolved.width}x${resolved.height}@${config.fps} · ${config.transport.name}",
-                errorMessage = null
-            )
         }
 
         lifecycleExecutor.execute {
+            runCatching { beforeStartWait?.invoke() }
+            runCatching { oldRunner?.close() }
+            runCatching { oldWireless?.close() }
             runCatching { oldRunner?.awaitStopped(2_000L) }
-            if (oldWireless != null) {
-                runCatching { Thread.sleep(200L) }
-            }
+            runCatching { oldWireless?.awaitClosed(2_000L) }
             synchronized(lock) {
                 if (generation != generationCounter.get()) return@execute
             }
@@ -147,21 +164,27 @@ class AndroidAutoSessionAdapter(
             wirelessManager = null
             lastCleanupLatch = cleanupDone
             oldJob?.cancel()
-            oldRunner?.close()
-            oldWireless?.close()
-            updateState(
-                running = false,
-                streaming = false,
-                stageCode = AndroidAutoCoreStage.IDLE,
-                statusText = "Idle",
-                detail = "",
-                errorMessage = null
-            )
+            _state.update {
+                it.copy(
+                    running = false,
+                    streaming = false,
+                    stageCode = AndroidAutoCoreStage.IDLE,
+                    statusText = "Idle",
+                    detail = "",
+                    hotspotSsid = null,
+                    hotspotIp = null,
+                    wifiDirectFallbackRequired = false,
+                    wifiDirectFallbackMessage = null,
+                    errorMessage = null
+                )
+            }
         }
         lifecycleExecutor.execute {
             try {
+                runCatching { oldRunner?.close() }
+                runCatching { oldWireless?.close() }
                 runCatching { oldRunner?.awaitStopped(2_000L) }
-                runCatching { oldWireless?.awaitClosed(1_500L) }
+                runCatching { oldWireless?.awaitClosed(2_000L) }
             } finally {
                 cleanupDone.countDown()
             }
@@ -252,12 +275,16 @@ class AndroidAutoSessionAdapter(
         val job = scope.launch {
             var target = initialDevice
             while (isActive && generation == generationCounter.get()) {
+                val nowMs = SystemClock.elapsedRealtime()
                 val accessory = UsbDeviceCompat.usbManager(appContext)?.deviceList?.values
                     ?.firstOrNull { UsbDeviceCompat.isInAccessoryMode(it) }
                 if (accessory != null) {
                     if (!usbMgr.hasPermission(accessory)) {
-                        requestUsbPermissionBestEffort(usbMgr, accessory)
-                        delay(750)
+                        if (UsbPermissionThrottle.tryAcquirePrompt(accessory.deviceId)) {
+                            lastPermissionPromptAtMs[accessory.deviceId] = nowMs
+                            requestUsbPermissionBestEffort(usbMgr, accessory)
+                        }
+                        delay(300)
                         continue
                     }
                     val conn = StandardUsbProjectionConnection(usbMgr, accessory)
@@ -265,6 +292,7 @@ class AndroidAutoSessionAdapter(
                         launchRunner(generation, conn, config)
                         break
                     }
+                    delay(400)
                 }
 
                 val candidate = target ?: usbMgr.deviceList.values.firstOrNull {
@@ -273,11 +301,10 @@ class AndroidAutoSessionAdapter(
                     UsbDeviceCompat.isAndroidDevice(it)
                 }
                 if (candidate != null && !UsbDeviceCompat.isInAccessoryMode(candidate)) {
-                    val nowMs = SystemClock.elapsedRealtime()
                     val lastAttempt = lastAoaSwitchAtMs[candidate.deviceId] ?: 0L
                     if (!usbMgr.hasPermission(candidate)) {
-                        if (nowMs - lastAttempt >= 2_500L) {
-                            lastAoaSwitchAtMs[candidate.deviceId] = nowMs
+                        if (UsbPermissionThrottle.tryAcquirePrompt(candidate.deviceId)) {
+                            lastPermissionPromptAtMs[candidate.deviceId] = nowMs
                             requestUsbPermissionBestEffort(usbMgr, candidate)
                         }
                     } else if (nowMs - lastAttempt >= 2_500L) {
@@ -292,9 +319,11 @@ class AndroidAutoSessionAdapter(
                         )
                         UsbAccessoryMode(usbMgr).connectAndSwitch(candidate)
                         target = null
+                        delay(250)
+                        continue
                     }
                 }
-                delay(750)
+                delay(300)
             }
         }
         synchronized(lock) {
@@ -342,14 +371,27 @@ class AndroidAutoSessionAdapter(
         }
     }
 
+    fun switchToHotspotFallback() {
+        wirelessManager?.switchToHotspotFallback()
+    }
+
     private fun startWirelessNative(generation: Int, config: AndroidAutoAdapterConfig) {
         if (generation != generationCounter.get()) return
+        val initialStatus = when (config.hotspotMode) {
+            AndroidAutoHotspotMode.WIFI_P2P -> "Connecting via Wi-Fi Direct"
+            AndroidAutoHotspotMode.LOCAL_ONLY_HOTSPOT -> "Connecting via Local Hotspot"
+            AndroidAutoHotspotMode.MANUAL -> "Waiting for Manual Hotspot"
+        }
         updateState(
             running = true,
             streaming = false,
             stageCode = AndroidAutoCoreStage.WAITING_FOR_TRANSPORT,
-            statusText = "Starting Wireless Android Auto",
-            detail = "Bluetooth RFCOMM + Wi-Fi Direct / Hotspot",
+            statusText = initialStatus,
+            detail = if (config.hotspotMode == AndroidAutoHotspotMode.WIFI_P2P) {
+                "Waiting for phone connection"
+            } else {
+                "Bluetooth RFCOMM + Hotspot"
+            },
             errorMessage = null
         )
         val mgr = AndroidAutoWirelessManager(
@@ -357,12 +399,16 @@ class AndroidAutoSessionAdapter(
             config = config,
             onStatus = { ssid, ip, status ->
                 if (generation != generationCounter.get()) return@AndroidAutoWirelessManager
+                val cleanDetail = when (config.hotspotMode) {
+                    AndroidAutoHotspotMode.MANUAL -> listOfNotNull(ssid, ip).joinToString(" · ")
+                    else -> ssid ?: ip.orEmpty()
+                }
                 _state.update { cur ->
                     cur.copy(
                         hotspotSsid = ssid ?: cur.hotspotSsid,
                         hotspotIp = ip ?: cur.hotspotIp,
                         statusText = status,
-                        detail = listOfNotNull(ssid, ip).joinToString(" · ")
+                        detail = cleanDetail
                     )
                 }
                 onStageChanged(AndroidAutoCoreStage.WAITING_FOR_TRANSPORT, status, null)
@@ -387,6 +433,20 @@ class AndroidAutoSessionAdapter(
                         detail = err,
                         errorMessage = err
                     )
+                }
+            },
+            onWifiDirectFallback = { fallbackMessage ->
+                if (generation == generationCounter.get()) {
+                    _state.update { cur ->
+                        cur.copy(
+                            statusText = fallbackMessage,
+                            detail = "Local hotspot fallback active",
+                            wifiDirectFallbackRequired = true,
+                            wifiDirectFallbackMessage = fallbackMessage,
+                            errorMessage = null
+                        )
+                    }
+                    onStageChanged(AndroidAutoCoreStage.WAITING_FOR_TRANSPORT, fallbackMessage, null)
                 }
             }
         )
@@ -432,14 +492,32 @@ class AndroidAutoSessionAdapter(
                     _state.update { it.copy(videoWidth = w, videoHeight = h) }
                 }
             },
+            onOemExitRequested = {
+                if (generation == generationCounter.get()) {
+                    onOemHomeRequested()
+                }
+            },
             onDisconnected = { reason ->
                 if (generation != generationCounter.get()) return@AndroidAutoProtocolRunner
+                val wirelessToClose: AndroidAutoWirelessManager?
                 synchronized(lock) {
                     protocolRunner = null
+                    if (reason != null && wirelessManager != null) {
+                        wirelessToClose = wirelessManager
+                        wirelessManager = null
+                    } else {
+                        wirelessToClose = null
+                    }
+                }
+                if (wirelessToClose != null) {
+                    lifecycleExecutor.execute {
+                        runCatching { wirelessToClose.close() }
+                        runCatching { wirelessToClose.awaitClosed(1_500L) }
+                    }
                 }
                 if (reason != null) {
                     updateState(
-                        running = wirelessManager != null,
+                        running = false,
                         streaming = false,
                         stageCode = AndroidAutoCoreStage.FAILED,
                         statusText = "Android Auto Disconnected",
@@ -447,6 +525,7 @@ class AndroidAutoSessionAdapter(
                         errorMessage = reason
                     )
                 } else {
+                    wirelessManager?.reopenForNextSession()
                     updateState(
                         running = wirelessManager != null,
                         streaming = false,
@@ -509,5 +588,9 @@ class AndroidAutoSessionAdapter(
             )
         }
         onStageChanged(stageCode, detail, errorMessage)
+    }
+
+    private companion object {
+        const val USB_PERMISSION_COOLDOWN_MS = 15_000L
     }
 }

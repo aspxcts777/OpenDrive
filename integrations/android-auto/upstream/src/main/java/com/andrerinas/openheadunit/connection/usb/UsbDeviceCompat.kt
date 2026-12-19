@@ -61,16 +61,41 @@ class UsbDeviceCompat(val wrappedDevice: UsbDevice) {
         fun isAawirelessIdle(device: UsbDevice): Boolean =
             device.vendorId == GOOGLE_VENDOR_ID && device.productId in AAWIRELESS_IDLE_PIDS
 
+        private val NON_PHONE_VENDOR_IDS = setOf(
+            0x05AC, // Apple
+            0x1A86, // CH341 / QinHeng MFi bridge
+            0x0403, // FTDI
+            0x10C4, // Silicon Labs CP210x
+            0x067B  // Prolific
+        )
+        private val KNOWN_ANDROID_VENDOR_IDS = setOf(
+            0x18D1, // Google
+            0x04E8, // Samsung
+            0x2717, // Xiaomi
+            0x2A70, // OnePlus
+            0x12D1, // Huawei
+            0x22D9, // Oppo / Realme
+            0x2D95, // Vivo
+            0x22B8, // Motorola
+            0x1004, // LG
+            0x054C, // Sony
+            0x0B05, // Asus
+            0x17EF, // Lenovo
+            0x0E8D  // MediaTek
+        )
+
         fun isAndroidDevice(device: UsbDevice): Boolean {
             if (isInAccessoryMode(device) || isAawirelessIdle(device)) return true
-            if (device.vendorId == 0x05AC) return false
+            if (device.vendorId in NON_PHONE_VENDOR_IDS) return false
+            if (device.vendorId in KNOWN_ANDROID_VENDOR_IDS) return true
             for (i in 0 until device.interfaceCount) {
                 val iface = device.getInterface(i)
-                if (iface.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC ||
-                    iface.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE
-                ) {
-                    return true
-                }
+                val isAdb = iface.interfaceClass == UsbConstants.USB_CLASS_VENDOR_SPEC &&
+                    iface.interfaceSubclass == 0x42 &&
+                    iface.interfaceProtocol == 0x01
+                val isMtpOrPtp = iface.interfaceClass == UsbConstants.USB_CLASS_STILL_IMAGE &&
+                    iface.interfaceSubclass == 0x01
+                if (isAdb || isMtpOrPtp) return true
             }
             return device.manufacturerName?.contains("android", ignoreCase = true) == true ||
                 device.productName?.contains("android", ignoreCase = true) == true

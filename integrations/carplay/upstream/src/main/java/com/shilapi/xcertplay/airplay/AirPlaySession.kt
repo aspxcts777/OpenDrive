@@ -25,12 +25,18 @@ data class AirPlayDeviceInfo(
 
 /** Session lifecycle and command callbacks for the driver/UI layer. */
 interface AirPlaySessionListener {
+    fun allowsLargeVideoResources(session: AirPlaySession): Boolean = false
+    fun onVideoResourceRejected(session: AirPlaySession, streamId: Long, reason: String, bodyBytes: Int) {}
+    fun onTcpAccepted(event: AirPlayTcpAccepted) {}
     fun onSessionActive(session: AirPlaySession) {}
     fun onSessionEnded(session: AirPlaySession) {}
+    fun onVideoFrameRendered(session: AirPlaySession) {}
     fun onTransportError(message: String) {}
     fun onDeviceInfo(session: AirPlaySession, info: AirPlayDeviceInfo) {}
     fun onHostUiRequested(session: AirPlaySession) {}
     fun onCommand(session: AirPlaySession, type: String, params: Map<String, Any?>) {}
+    fun onRemoteControlMessage(session: AirPlaySession, streamId: Long, message: Map<String, Any?>) {}
+    fun onVideoPlaybackUiRequested(session: AirPlaySession) {}
     fun onDebugLog(message: String) {}
 }
 
@@ -44,6 +50,8 @@ interface AirPlayMediaHandler {
     fun onSessionClosed(session: AirPlaySession) {}
     fun setIapTunnelHandler(handler: ((BlockingDuplexByteStream) -> Boolean)?) {}
     fun onSetupResponseSent(session: AirPlaySession) {}
+    fun hasMainScreenOutput(): Boolean = true
+    fun mainScreenOutputAttachments(): Long = 0L
 }
 
 /**
@@ -64,9 +72,17 @@ class AirPlaySession(
     internal val pairSetup = PairSetup(identity, pairings)
     internal val pairVerify = PairVerify(identity, pairings)
     internal var cipher: ControlCipher? = null
+    internal var controlBodyBudget = ControlBodyBudget.shared
     internal var encBuf = ByteArray(0)
     internal var deviceBtMac = ""
     internal val activeStreams = linkedSetOf<Int>()
+
+    @Volatile private var mainFrameRendered = false
+    val hasRenderedMainFrame: Boolean get() = mainFrameRendered && !closed.get()
+    @Volatile private var audioReceived = false
+    val hasReceivedAudio: Boolean get() = audioReceived && !closed.get()
+    @Volatile private var mainVideoReceived = false
+    val hasReceivedMainVideo: Boolean get() = mainVideoReceived && !closed.get()
 
     private val closed = AtomicBoolean(false)
     private val notified = AtomicBoolean(false)
@@ -96,6 +112,20 @@ class AirPlaySession(
     fun syncedNtp(): BigInteger = ntp.syncedNtp()
 
     internal fun logDebug(message: String) = debugLog(message)
+
+    internal fun videoFrameRendered() {
+        if (closed.get()) return
+        mainFrameRendered = true
+        listener.onVideoFrameRendered(this)
+    }
+
+    internal fun noteAudioReceived() {
+        if (!audioReceived) audioReceived = true
+    }
+
+    internal fun noteMainVideoReceived() {
+        if (!mainVideoReceived) mainVideoReceived = true
+    }
 
     internal fun logTrace(message: String) = trace(message)
 

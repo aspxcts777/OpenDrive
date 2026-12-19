@@ -41,7 +41,7 @@ class AndroidAutoAudioPipeline(
         private var playbackStarted = channel != Channel.ID_AUD
         private var prebufferedBytes = 0
         private val startThresholdBytes = if (channel == Channel.ID_AUD) {
-            (sampleRate * channelCount * 2 * 180) / 1000
+            (sampleRate * channelCount * 2 * 60) / 1000
         } else {
             0
         }
@@ -182,7 +182,7 @@ class AndroidAutoAudioPipeline(
             .coerceAtLeast(8192)
         val channelCount = if (channelMask == AudioFormat.CHANNEL_OUT_STEREO) 2 else 1
         val targetBuf = if (channel == Channel.ID_AUD) {
-            maxOf(minBuf * 6, sampleRate * channelCount * 2 * 550 / 1000)
+            maxOf(minBuf * 3, sampleRate * channelCount * 2 * 220 / 1000)
         } else {
             minBuf * 2
         }
@@ -305,9 +305,11 @@ class AndroidAutoAudioPipeline(
         micRunning.set(false)
         val rec = audioRecord
         runCatching { rec?.stop() }
-        micThread?.let { thread ->
-            if (Thread.currentThread() !== thread) {
-                runCatching { thread.join(350L) }
+        val thread = micThread
+        if (thread != null && Thread.currentThread() !== thread) {
+            runCatching { thread.join(350L) }
+            if (thread.isAlive) {
+                runCatching { rec?.release() }
             }
         }
         micThread = null

@@ -65,7 +65,7 @@ class UsbAccessoryMode(private val usbMgr: UsbManager) {
             USB_TIMEOUT_IN_MS
         )
         AppLog.i("UsbAccessoryMode: ACC_REQ_START sent (len=$len), waiting for re-enumeration")
-        runCatching { Thread.sleep(500) }
+        runCatching { Thread.sleep(150) }
         return true
     }
 

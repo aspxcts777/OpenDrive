@@ -184,5 +184,7 @@ data class AndroidAutoAdapterState(
     val hotspotIp: String? = null,
     val videoWidth: Int = 1280,
     val videoHeight: Int = 720,
+    val wifiDirectFallbackRequired: Boolean = false,
+    val wifiDirectFallbackMessage: String? = null,
     val errorMessage: String? = null
 )

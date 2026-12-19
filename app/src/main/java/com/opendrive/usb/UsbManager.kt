@@ -7,7 +7,11 @@ import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbManager as AndroidUsbManager
 import android.os.Build
+import android.os.SystemClock
+import com.andrerinas.openheadunit.connection.usb.UsbDeviceCompat
+import com.andrerinas.openheadunit.connection.usb.UsbPermissionThrottle
 import com.opendrive.nativebridge.NativeEngine
+import java.util.concurrent.ConcurrentHashMap
 
 enum class DetectedUsbRole {
     APPLE_IPHONE,
@@ -32,6 +36,7 @@ data class DetectedUsbDevice(
 class UsbManager(context: Context) {
     private val appContext = context.applicationContext
     private val systemUsb = appContext.getSystemService(Context.USB_SERVICE) as? AndroidUsbManager
+    private val pendingPermissionRequests = ConcurrentHashMap<Int, Long>()
 
     fun listDevices(): List<DetectedUsbDevice> {
         val mgr = systemUsb ?: return emptyList()
@@ -76,9 +81,13 @@ class UsbManager(context: Context) {
     fun hasPermission(device: UsbDevice): Boolean =
         systemUsb?.hasPermission(device) == true
 
-    fun requestPermission(device: UsbDevice) {
-        val mgr = systemUsb ?: return
-        if (mgr.hasPermission(device)) return
+    fun requestPermission(device: UsbDevice): Boolean {
+        val mgr = systemUsb ?: return false
+        if (mgr.hasPermission(device)) return false
+        if (!UsbPermissionThrottle.tryAcquirePrompt(device.deviceId)) {
+            return false
+        }
+        pendingPermissionRequests[device.deviceId] = SystemClock.elapsedRealtime()
         val intent = Intent(appContext, UsbPermissionReceiver::class.java).apply {
             action = UsbPermissionReceiver.ACTION_USB_PERMISSION
         }
@@ -89,11 +98,20 @@ class UsbManager(context: Context) {
         }
         val pendingIntent = PendingIntent.getBroadcast(appContext, device.deviceId, intent, flags)
         mgr.requestPermission(device, pendingIntent)
+        return true
+    }
+
+    fun clearPermissionCooldown(deviceId: Int) {
+        pendingPermissionRequests.remove(deviceId)
+        UsbPermissionThrottle.clear(deviceId)
     }
 
     private fun fallbackClassify(device: UsbDevice): DetectedUsbRole {
         if (device.vendorId == APPLE_VENDOR_ID) {
             return DetectedUsbRole.APPLE_IPHONE
+        }
+        if (UsbDeviceCompat.isInAccessoryMode(device) || UsbDeviceCompat.isAndroidDevice(device)) {
+            return DetectedUsbRole.ANDROID_PHONE
         }
         if (device.vendorId == GOOGLE_VENDOR_ID &&
             (device.productId in 0x2D00..0x2D05 || device.productId in 0x4EE0..0x4EE7)
@@ -122,5 +140,6 @@ class UsbManager(context: Context) {
         const val GOOGLE_VENDOR_ID = 0x18D1
         const val CH341_VENDOR_ID = 0x1A86
         const val CH341_PRODUCT_ID = 0x5512
+        private const val PERMISSION_REQUEST_COOLDOWN_MS = 15_000L
     }
 }

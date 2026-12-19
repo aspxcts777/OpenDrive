@@ -79,6 +79,11 @@ class CarPlaySessionAdapter(
     @Volatile private var streamWidth: Int = 1920
     @Volatile private var streamHeight: Int = 1080
     private var activeMfiMode: CarPlayMfiMode = CarPlayMfiMode.LOCAL_FILES
+    @Volatile private var activeTransport: CarPlayTransportMode = CarPlayTransportMode.WIRED
+    @Volatile private var activeHotspotMode: CarPlayHotspotMode = CarPlayHotspotMode.WIFI_P2P
+    @Volatile private var activeConfig: CarPlayAdapterConfig? = null
+    @Volatile private var fallbackNoticeOnStart: String? = null
+    @Volatile private var lastCleanupLatch: java.util.concurrent.CountDownLatch? = null
 
     private fun createSessionListener(generation: Int) = object : AirPlaySessionListener {
         override fun onSessionActive(session: AirPlaySession) {
@@ -134,6 +139,24 @@ class CarPlaySessionAdapter(
     fun start(
         config: CarPlayAdapterConfig,
         beforeStartWait: (() -> Unit)? = null
+    ): Result<Unit> = startInternal(config, beforeStartWait, fallbackNotice = null)
+
+    fun switchToHotspotFallback(): Boolean {
+        val current = activeConfig ?: return false
+        if (current.transport != CarPlayTransportMode.WIRELESS) return false
+        val fallbackConfig = current.copy(hotspotMode = CarPlayHotspotMode.LOCAL_ONLY_HOTSPOT)
+        startInternal(
+            config = fallbackConfig,
+            beforeStartWait = null,
+            fallbackNotice = WIFI_DIRECT_FALLBACK_MESSAGE
+        )
+        return true
+    }
+
+    private fun startInternal(
+        config: CarPlayAdapterConfig,
+        beforeStartWait: (() -> Unit)? = null,
+        fallbackNotice: String? = null
     ): Result<Unit> {
         val preflight = runCatching {
             if (config.mfiMode == CarPlayMfiMode.LOCAL_FILES) {
@@ -174,21 +197,34 @@ class CarPlaySessionAdapter(
             locationSource = null
             audioFocus = null
             activeMfiMode = config.mfiMode
-            oldController?.sendTouch(emptyList())
-            oldController?.close()
+            activeTransport = config.transport
+            activeHotspotMode = config.hotspotMode
+            activeConfig = config
+            fallbackNoticeOnStart = fallbackNotice
             val resolvedDisplay = resolveDisplayConfig(config)
             streamWidth = resolvedDisplay.widthPixels
             streamHeight = resolvedDisplay.heightPixels
+            _state.update {
+                it.copy(
+                    hotspotSsid = null,
+                    hotspotAddress = null,
+                    wifiDirectFallbackRequired = fallbackNotice != null,
+                    wifiDirectFallbackMessage = fallbackNotice
+                )
+            }
             updateState(
                 running = true,
                 streaming = false,
-                stageCode = CarPlayCoreStage.DISCOVERING_MFI,
-                statusText = if (oldController != null) {
-                    "Reconnecting Apple CarPlay..."
-                } else {
-                    "Starting Apple CarPlay (${config.transport.name})"
+                stageCode = if (fallbackNotice != null) CarPlayCoreStage.STARTING_WIRELESS else CarPlayCoreStage.DISCOVERING_MFI,
+                statusText = when {
+                    fallbackNotice != null -> fallbackNotice
+                    oldController != null -> "Reconnecting Apple CarPlay..."
+                    config.transport == CarPlayTransportMode.WIRELESS && config.hotspotMode == CarPlayHotspotMode.WIFI_P2P ->
+                        "Connecting via Wi-Fi Direct"
+                    else -> "Starting Apple CarPlay (${config.transport.name})"
                 },
-                detail = "${resolvedDisplay.widthPixels}x${resolvedDisplay.heightPixels}@${resolvedDisplay.fps} · .p7b + .pk8",
+                detail = fallbackNotice?.let { "Connect via local hotspot" }
+                    ?: "${resolvedDisplay.widthPixels}x${resolvedDisplay.heightPixels}@${resolvedDisplay.fps} · .p7b + .pk8",
                 errorMessage = null
             )
         }
@@ -216,7 +252,7 @@ class CarPlaySessionAdapter(
                 attachedSurface
             }
             val audioBufferDurationMs = if (config.transport == CarPlayTransportMode.WIRELESS) {
-                700
+                260
             } else {
                 com.shilapi.xcertplay.media.MainMediaAudioBuffer.DEFAULT_DURATION_MS
             }
@@ -322,7 +358,7 @@ class CarPlaySessionAdapter(
             ctrl.start()
         }.onFailure { err ->
             if (generation == generationCounter.get()) {
-                stop()
+                releaseActiveResourcesAsync()
                 val msg = err.message ?: err.javaClass.simpleName
                 updateState(
                     running = false,
@@ -341,6 +377,7 @@ class CarPlaySessionAdapter(
         val oldSink: AndroidMediaSink?
         val oldLocationProvider: VehicleLocationProvider?
         val oldLocationSource: AndroidCarPlayLocationProvider?
+        val cleanupDone = java.util.concurrent.CountDownLatch(1)
         synchronized(lock) {
             generationCounter.incrementAndGet()
             oldController = controller
@@ -352,8 +389,17 @@ class CarPlaySessionAdapter(
             locationProvider = null
             locationSource = null
             audioFocus = null
-            oldController?.sendTouch(emptyList())
-            oldController?.close()
+            activeConfig = null
+            fallbackNoticeOnStart = null
+            lastCleanupLatch = cleanupDone
+            _state.update {
+                it.copy(
+                    hotspotSsid = null,
+                    hotspotAddress = null,
+                    wifiDirectFallbackRequired = false,
+                    wifiDirectFallbackMessage = null
+                )
+            }
             updateState(
                 running = false,
                 streaming = false,
@@ -364,8 +410,18 @@ class CarPlaySessionAdapter(
             )
         }
         lifecycleExecutor.execute {
-            closeResourcesBlocking(oldController, oldSink, oldLocationProvider, oldLocationSource)
+            try {
+                runCatching { oldController?.sendTouch(emptyList()) }
+                closeResourcesBlocking(oldController, oldSink, oldLocationProvider, oldLocationSource)
+            } finally {
+                cleanupDone.countDown()
+            }
         }
+    }
+
+    fun awaitStopped(timeoutMillis: Long) {
+        val latch = lastCleanupLatch ?: return
+        runCatching { latch.await(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS) }
     }
 
     fun attachSurface(surface: Surface, width: Int, height: Int) = synchronized(lock) {
@@ -562,12 +618,37 @@ class CarPlaySessionAdapter(
                 running = true,
                 streaming = false,
                 stageCode = CarPlayCoreStage.STARTING_WIRELESS,
-                statusText = "Starting CarPlay Wireless Hotspot",
-                detail = "Initializing Wi-Fi P2P / Hotspot",
+                statusText = when {
+                    _state.value.wifiDirectFallbackRequired ->
+                        _state.value.wifiDirectFallbackMessage ?: WIFI_DIRECT_FALLBACK_MESSAGE
+                    activeHotspotMode == CarPlayHotspotMode.WIFI_P2P -> "Connecting via Wi-Fi Direct"
+                    activeHotspotMode == CarPlayHotspotMode.LOCAL_ONLY_HOTSPOT -> "Connecting via Local Hotspot"
+                    else -> "Starting CarPlay Wireless Hotspot"
+                },
+                detail = when {
+                    _state.value.wifiDirectFallbackRequired -> "Connect via local hotspot"
+                    activeHotspotMode == CarPlayHotspotMode.WIFI_P2P -> "Starting Wi-Fi Direct..."
+                    else -> "Starting Hotspot..."
+                },
                 errorMessage = null
             )
+            is CarPlayStatus.WifiDirectFallbackRequired -> {
+                _state.update {
+                    it.copy(
+                        running = true,
+                        streaming = false,
+                        stageCode = CarPlayCoreStage.STARTING_WIRELESS,
+                        statusText = status.message,
+                        detail = "Connect via local hotspot",
+                        wifiDirectFallbackRequired = true,
+                        wifiDirectFallbackMessage = status.message,
+                        errorMessage = null
+                    )
+                }
+                onStageChanged(CarPlayCoreStage.STARTING_WIRELESS, status.message, null)
+            }
             is CarPlayStatus.HotspotReady -> {
-                val hotspotDetail = "${status.backend}: ${status.ssid} (${status.band} ch ${status.channel})"
+                val hotspotDetail = "${status.band} · ${status.ssid}"
                 _state.update {
                     it.copy(
                         hotspotSsid = status.ssid,
@@ -579,14 +660,31 @@ class CarPlaySessionAdapter(
             }
             CarPlayStatus.WaitingForPairedIphone,
             CarPlayStatus.WaitingForIphone,
-            CarPlayStatus.DiscoveringIphone -> updateState(
-                running = true,
-                streaming = false,
-                stageCode = CarPlayCoreStage.WAITING_FOR_DEVICE,
-                statusText = "Waiting for iPhone",
-                detail = status.javaClass.simpleName,
-                errorMessage = null
-            )
+            CarPlayStatus.DiscoveringIphone -> {
+                val cur = _state.value
+                val wirelessWifiDirect = activeTransport == CarPlayTransportMode.WIRELESS &&
+                    activeHotspotMode == CarPlayHotspotMode.WIFI_P2P &&
+                    !cur.wifiDirectFallbackRequired
+                val fallbackActive = activeTransport == CarPlayTransportMode.WIRELESS &&
+                    cur.wifiDirectFallbackRequired
+                updateState(
+                    running = true,
+                    streaming = false,
+                    stageCode = CarPlayCoreStage.WAITING_FOR_DEVICE,
+                    statusText = when {
+                        fallbackActive -> cur.wifiDirectFallbackMessage ?: WIFI_DIRECT_FALLBACK_MESSAGE
+                        wirelessWifiDirect -> "Connecting via Wi-Fi Direct"
+                        else -> "Waiting for iPhone"
+                    },
+                    detail = when {
+                        fallbackActive -> cur.hotspotSsid?.let { "Local Hotspot · $it" } ?: "Connect via local hotspot"
+                        wirelessWifiDirect -> cur.hotspotSsid?.let { "Wi-Fi: $it · Waiting for iPhone Bluetooth" }
+                            ?: "Waiting for iPhone Bluetooth"
+                        else -> status.javaClass.simpleName
+                    },
+                    errorMessage = null
+                )
+            }
             CarPlayStatus.RequestingIphonePermission -> updateState(
                 running = true,
                 streaming = false,
@@ -598,14 +696,33 @@ class CarPlaySessionAdapter(
             CarPlayStatus.WaitingForReenumeration,
             CarPlayStatus.SelectingConfiguration,
             CarPlayStatus.OpeningDataPaths,
-            CarPlayStatus.ConnectingBluetooth -> updateState(
-                running = true,
-                streaming = false,
-                stageCode = CarPlayCoreStage.HANDSHAKING_IAP2,
-                statusText = "Connecting to iPhone",
-                detail = status.javaClass.simpleName,
-                errorMessage = null
-            )
+            CarPlayStatus.ConnectingBluetooth -> {
+                val cur = _state.value
+                val wirelessWifiDirect = activeTransport == CarPlayTransportMode.WIRELESS &&
+                    activeHotspotMode == CarPlayHotspotMode.WIFI_P2P &&
+                    !cur.wifiDirectFallbackRequired &&
+                    status == CarPlayStatus.ConnectingBluetooth
+                val fallbackActive = activeTransport == CarPlayTransportMode.WIRELESS &&
+                    cur.wifiDirectFallbackRequired &&
+                    status == CarPlayStatus.ConnectingBluetooth
+                updateState(
+                    running = true,
+                    streaming = false,
+                    stageCode = CarPlayCoreStage.HANDSHAKING_IAP2,
+                    statusText = when {
+                        fallbackActive -> cur.wifiDirectFallbackMessage ?: WIFI_DIRECT_FALLBACK_MESSAGE
+                        wirelessWifiDirect -> "Connecting via Wi-Fi Direct"
+                        else -> "Connecting to iPhone"
+                    },
+                    detail = when {
+                        fallbackActive -> cur.hotspotSsid?.let { "Local Hotspot · $it" } ?: "Connect via local hotspot"
+                        wirelessWifiDirect -> cur.hotspotSsid?.let { "Wi-Fi: $it · Connecting Bluetooth" }
+                            ?: "Connecting Bluetooth"
+                        else -> status.javaClass.simpleName
+                    },
+                    errorMessage = null
+                )
+            }
             CarPlayStatus.Pairing,
             CarPlayStatus.ConnectingControl,
             CarPlayStatus.RunningControl,
@@ -618,11 +735,16 @@ class CarPlaySessionAdapter(
                 errorMessage = null
             )
             CarPlayStatus.AttachingNetwork,
-            CarPlayStatus.WirelessActive -> updateState(
+            CarPlayStatus.WirelessActive,
+            CarPlayStatus.WirelessActiveFallback -> updateState(
                 running = true,
                 streaming = _state.value.streaming,
-                stageCode = CarPlayCoreStage.HANDSHAKING_AIRPLAY,
-                statusText = "Starting AirPlay CarPlay Session",
+                stageCode = if (status == CarPlayStatus.WirelessActive || status == CarPlayStatus.WirelessActiveFallback) {
+                    if (_state.value.streaming) CarPlayCoreStage.STREAMING else CarPlayCoreStage.HANDSHAKING_AIRPLAY
+                } else {
+                    CarPlayCoreStage.HANDSHAKING_AIRPLAY
+                },
+                statusText = if (_state.value.streaming) _state.value.statusText else "Starting AirPlay CarPlay Session",
                 detail = status.javaClass.simpleName,
                 errorMessage = null
             )
@@ -635,6 +757,7 @@ class CarPlaySessionAdapter(
                 errorMessage = null
             )
             is CarPlayStatus.Failed -> {
+                val retryable = status.startupFailure?.retryable ?: true
                 releaseActiveResourcesAsync()
                 updateState(
                     running = false,
@@ -642,7 +765,8 @@ class CarPlaySessionAdapter(
                     stageCode = CarPlayCoreStage.FAILED,
                     statusText = "CarPlay Failed",
                     detail = status.message,
-                    errorMessage = status.message
+                    errorMessage = status.message,
+                    retryableError = retryable
                 )
             }
         }
@@ -654,7 +778,8 @@ class CarPlaySessionAdapter(
         stageCode: Int,
         statusText: String,
         detail: String,
-        errorMessage: String?
+        errorMessage: String?,
+        retryableError: Boolean = true
     ) {
         _state.update {
             it.copy(
@@ -665,7 +790,8 @@ class CarPlaySessionAdapter(
                 detail = detail,
                 streamWidth = streamWidth,
                 streamHeight = streamHeight,
-                errorMessage = errorMessage
+                errorMessage = errorMessage,
+                retryableError = retryableError
             )
         }
         onStageChanged(stageCode, detail, errorMessage)
@@ -706,7 +832,7 @@ class CarPlaySessionAdapter(
                 modelIdentifier = config.model.ifBlank { "OpenDrive" },
                 manufacturer = config.manufacturer.ifBlank { "OpenDrive" },
                 serialNumber = "OPENDRIVE001",
-                firmwareVersion = "1.1.0",
+                firmwareVersion = "1.1.1",
                 hardwareVersion = "1.0",
                 carPlayUsbInterfaceNumber = 3,
                 externalAccessoryProtocol = "com.opendrive",
@@ -718,6 +844,7 @@ class CarPlaySessionAdapter(
             wirelessHotspotMode = hotspotMode,
             manualHotspotSsid = config.manualHotspotSsid.takeIf { it.isNotBlank() },
             manualHotspotPassphrase = config.manualHotspotPassphrase.takeIf { it.isNotBlank() },
+            wirelessBluetoothDeviceAddress = config.targetBluetoothAddress.takeIf { it.isNotBlank() },
             locationReportingEnabled = config.locationReportingEnabled
         )
     }
@@ -934,6 +1061,8 @@ class CarPlaySessionAdapter(
     private companion object {
         const val STREAM_TYPE_MAIN_SCREEN = 110
         const val CONTROLLER_CLOSE_TIMEOUT_MILLIS = 7_500L
+        const val WIFI_DIRECT_FALLBACK_MESSAGE =
+            "Looks like something went wrong or this headunit doesn't support Wi-Fi Direct. Connect via local hotspot"
         const val PREFS_NAME = "opendrive_carplay_prefs"
         const val KEY_IDENT_PRIVATE = "identity_private"
         const val KEY_IDENT_PUBLIC = "identity_public"

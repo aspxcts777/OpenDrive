@@ -41,19 +41,28 @@ class StandardUsbProjectionConnection(
                 disconnect()
                 return@withContext false
             }
-            val iface = device.getInterface(0)
-            usbInterface = iface
-            if (!conn.claimInterface(iface, true)) {
+            var claimedIface: UsbInterface? = null
+            var chosenIn: UsbEndpoint? = null
+            var chosenOut: UsbEndpoint? = null
+            for (idx in 0 until device.interfaceCount) {
+                val iface = device.getInterface(idx)
+                val (inEp, outEp) = UsbDeviceCompat.selectEndpoints(iface)
+                if (inEp != null && outEp != null) {
+                    if (conn.claimInterface(iface, true)) {
+                        claimedIface = iface
+                        chosenIn = inEp
+                        chosenOut = outEp
+                        break
+                    }
+                }
+            }
+            if (claimedIface == null || chosenIn == null || chosenOut == null) {
                 disconnect()
                 return@withContext false
             }
-            val (inEp, outEp) = UsbDeviceCompat.selectEndpoints(iface)
-            endpointIn = inEp
-            endpointOut = outEp
-            if (inEp == null || outEp == null) {
-                disconnect()
-                return@withContext false
-            }
+            usbInterface = claimedIface
+            endpointIn = chosenIn
+            endpointOut = chosenOut
             usbDeviceConnected = UsbDeviceCompat(device)
             consecutiveReadErrors = 0
             firstErrorTimeMs = 0L
@@ -117,6 +126,13 @@ class StandardUsbProjectionConnection(
                     -1
                 }
                 if (read < 0) {
+                    val stillPresent = runCatching {
+                        usbMgr.deviceList.containsKey(device.deviceName)
+                    }.getOrDefault(true)
+                    if (!stillPresent) {
+                        disconnect()
+                        return -1
+                    }
                     consecutiveReadErrors++
                     if (consecutiveReadErrors == 1) {
                         val gap = SystemClock.elapsedRealtime() - lastSuccessTimeMs
@@ -124,12 +140,12 @@ class StandardUsbProjectionConnection(
                             firstErrorTimeMs = SystemClock.elapsedRealtime()
                         }
                     }
-                    if (SystemClock.elapsedRealtime() - firstErrorTimeMs > 3_000L) {
+                    // Normal USB bulkTransfer returns -1 on timeout; only tear down on sustained failure
+                    // when no data moves across a long window (> 15s) or very short repeated zero-timeout loops.
+                    val errorElapsedMs = SystemClock.elapsedRealtime() - firstErrorTimeMs
+                    if (errorElapsedMs > 15_000L && SystemClock.elapsedRealtime() - lastSuccessTimeMs > 15_000L) {
                         disconnect()
                         return -1
-                    }
-                    if (consecutiveReadErrors >= 5) {
-                        runCatching { Thread.sleep(200) }
                     }
                     return if (totalReturned > 0) totalReturned else -1
                 }

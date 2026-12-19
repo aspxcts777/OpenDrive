@@ -1,5 +1,6 @@
 package com.opendrive.androidauto
 
+import android.net.wifi.p2p.WifiP2pConfig
 import com.andrerinas.openheadunit.aap.protocol.proto.Control
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -53,5 +54,19 @@ class AndroidAutoAdapterConfigTest {
         assertFalse(state.running)
         assertFalse(state.streaming)
         assertEquals(AndroidAutoCoreStage.IDLE, state.stageCode)
+    }
+
+    @Test
+    fun wifiP2pUses24GhzDirectlyWhen5GhzUnsupportedAndFallsBackWhenSupported() {
+        assertEquals(
+            listOf(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ),
+            AndroidAutoWirelessManager.preferredP2pOperatingBands(supports5Ghz = false)
+        )
+        assertEquals(
+            listOf(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ, WifiP2pConfig.GROUP_OWNER_BAND_2GHZ),
+            AndroidAutoWirelessManager.preferredP2pOperatingBands(supports5Ghz = true)
+        )
+        assertEquals("2.4 GHz", AndroidAutoWirelessManager.p2pBandLabel(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ))
+        assertEquals("5 GHz", AndroidAutoWirelessManager.p2pBandLabel(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ))
     }
 }

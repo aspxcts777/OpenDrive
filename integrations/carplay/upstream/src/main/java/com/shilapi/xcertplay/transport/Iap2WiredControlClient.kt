@@ -25,19 +25,22 @@ class Iap2WiredControlClient(
         identification: Iap2IdentificationConfig,
         endpoint: Iap2WiredCarPlayEndpoint,
         availableCurrentMilliAmps: Int,
-        bringUpTimeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        timeoutMillis: Long = DEFAULT_TIMEOUT_MILLIS,
+        bringUpTimeoutMillis: Long = timeoutMillis,
         locationProvider: Iap2LocationProvider? = null,
         vehicleStatusProvider: VehicleStatusProvider? = null,
         onReady: () -> Unit = {},
         onStopped: () -> Unit = {},
         onIncoming: (Iap2Frame) -> Unit = {},
         onProgress: (String) -> Unit = {},
+        startSessionAgain: () -> StartAgain = { StartAgain.DONE },
     ): Iap2WiredControlResult {
         require(availableCurrentMilliAmps in 0..0xffff) {
             "availableCurrentMilliAmps must be in 0..65535"
         }
-        require(bringUpTimeoutMillis in 1..MAX_TIMEOUT_MILLIS) {
-            "bringUpTimeoutMillis must be in 1..$MAX_TIMEOUT_MILLIS"
+        val effectiveTimeout = if (timeoutMillis != DEFAULT_TIMEOUT_MILLIS) timeoutMillis else bringUpTimeoutMillis
+        require(effectiveTimeout == NO_TIMEOUT_MILLIS || effectiveTimeout in 1..MAX_TIMEOUT_MILLIS) {
+            "timeoutMillis must be in 1..$MAX_TIMEOUT_MILLIS or NO_TIMEOUT_MILLIS"
         }
 
         val vehicleReporter = Iap2VehicleStatusReporter(vehicleStatusProvider,
@@ -49,7 +52,7 @@ class Iap2WiredControlClient(
             gpsLocationEnabled = locationComponents.any { it == 1 || it == 2 },
             vehicleSpeedEnabled = 4 in locationComponents,
         )
-        val bringUpDeadlineNanos = deadlineAfter(bringUpTimeoutMillis)
+        val bringUpDeadlineNanos = if (effectiveTimeout == NO_TIMEOUT_MILLIS) Long.MAX_VALUE else deadlineAfter(effectiveTimeout)
         Iap2IdentificationClient(session).identify(
             controlIdentification,
             requireRemaining(bringUpDeadlineNanos),
@@ -69,6 +72,7 @@ class Iap2WiredControlClient(
 
         var forwardedFrames = 0
         var carPlayStartSessions = 0
+        var startAgainDecided = false
         val locationSubscription = Iap2LocationSubscription()
         var locationActive = false
         var locationSentLogged = false
@@ -92,14 +96,25 @@ class Iap2WiredControlClient(
                     onProgress("iap2 tx=0xfffb location-information")
                 }
                 val pollTimeout = if (locationActive) {
-                    // Wake when the next sentence is due instead of a fixed second, so the phone's
-                    // interval is met without the drift of an early wake followed by a full wait.
                     (locationSubscription.millisUntilDue() ?: LOCATION_POLL_INTERVAL_MILLIS)
                         .coerceIn(LOCATION_MIN_POLL_MILLIS, LOCATION_POLL_INTERVAL_MILLIS)
                 } else {
                     CONTROL_POLL_INTERVAL_MILLIS
                 }
-                val incoming = session.recv(vehicleReporter.pollTimeout(pollTimeout))
+                if (carPlayStartSessions > 0 && !startAgainDecided) {
+                    when (startSessionAgain()) {
+                        StartAgain.WAIT -> Unit
+                        StartAgain.SEND -> {
+                            startAgainDecided = true
+                            sendDuringControl(carPlayStartSession(endpoint))
+                            carPlayStartSessions++
+                            onProgress(START_SESSION_AGAIN_PROGRESS)
+                        }
+                        StartAgain.DONE -> startAgainDecided = true
+                    }
+                }
+                val startAgainCap = if (carPlayStartSessions > 0 && !startAgainDecided) START_AGAIN_POLL_MILLIS else pollTimeout
+                val incoming = session.recv(minOf(vehicleReporter.pollTimeout(pollTimeout), startAgainCap))
                 if (incoming == null) {
                     if (session.isClosed) {
                         return Iap2WiredControlResult(
@@ -200,7 +215,13 @@ class Iap2WiredControlClient(
         }
     }
 
+    enum class StartAgain { WAIT, SEND, DONE }
+
     companion object {
+        const val NO_TIMEOUT_MILLIS = Long.MAX_VALUE
+        const val START_SESSION_AGAIN_PROGRESS =
+            "iap2 tx=0x4301 carplay-start-session again: no AirPlay connection since the USB network opened"
+        private const val START_AGAIN_POLL_MILLIS = 500L
         private const val CARPLAY_AVAILABILITY = 0x4300
         private const val CARPLAY_START_SESSION = 0x4301
         private const val LOCATION_POLL_INTERVAL_MILLIS = 1_000L
@@ -305,7 +326,7 @@ enum class Iap2WiredControlStage {
     CARPLAY_START_SENT,
 }
 
-enum class Iap2WiredControlTerminal { CHANNEL_CLOSED }
+enum class Iap2WiredControlTerminal { CHANNEL_CLOSED, TIMED_OUT }
 
 /** End state of the control loop only; it is not evidence of NCM or AirPlay availability. */
 data class Iap2WiredControlResult(

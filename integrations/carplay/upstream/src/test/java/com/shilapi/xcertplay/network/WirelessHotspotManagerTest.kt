@@ -1,9 +1,11 @@
 package com.shilapi.xcertplay.network
 
 import android.net.wifi.SoftApConfiguration
+import android.net.wifi.p2p.WifiP2pConfig
 import com.shilapi.xcertplay.transport.Iap2WirelessSecurity
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WirelessHotspotManagerTest {
@@ -29,9 +31,20 @@ class WirelessHotspotManagerTest {
     fun convertsKnownChannelAndBandToFrequency() {
         assertEquals(2412, wifiChannelToFrequencyMhz(1, band = 1))
         assertEquals(5180, wifiChannelToFrequencyMhz(36, band = 2))
-        assertEquals(5955, wifiChannelToFrequencyMhz(1, band = 3))
+        assertEquals(5955, wifiChannelToFrequencyMhz(1, band = 4))
+        assertNull(wifiChannelToFrequencyMhz(1, band = 3)) // Multi-band auto is not 6 GHz.
         assertNull(wifiChannelToFrequencyMhz(0, band = 2))
         assertNull(wifiChannelToFrequencyMhz(36, band = null))
+    }
+
+    @Test
+    fun legacyHotspotBandUsesItsOwnConstants() {
+        assertEquals(2412, wifiChannelToFrequencyMhz(1, legacyHotspotBandToSoftApBand(0)))
+        assertEquals(5745, wifiChannelToFrequencyMhz(149, legacyHotspotBandToSoftApBand(1)))
+        assertNull(wifiChannelToFrequencyMhz(1, legacyHotspotBandToSoftApBand(-1)))
+        assertEquals("2.4 / 5 GHz (auto)", wifiBandLabel(3))
+        assertEquals("6 GHz", wifiBandLabel(4))
+        assertNull(legacyHotspotBandToSoftApBand(null))
     }
 
     @Test
@@ -71,47 +84,34 @@ class WirelessHotspotManagerTest {
 
     @Test
     fun prefersApInterfaceOverVirtualInterfacesInLocalOnlyHotspotFallback() {
-        val selected = selectLocalOnlyHotspotInterfaceName(
+        val selected = LocalOnlyHotspotInterfacePolicy.select(
             candidates = listOf(
-                LocalOnlyInterfaceDescriptor(
+                LocalOnlyHotspotInterfacePolicy.Candidate(
                     name = "tun0",
-                    hasHotspotAddress = true,
-                    hasPrivate192Address = true,
-                    hasSiteLocalAddress = true,
-                    hasLinkLocalAddress = false,
+                    ipv4 = setOf("10.0.0.1"),
+                    bssid = "02:00:00:00:00:01",
                 ),
-                LocalOnlyInterfaceDescriptor(
+                LocalOnlyHotspotInterfacePolicy.Candidate(
                     name = "ap0",
-                    hasHotspotAddress = true,
-                    hasPrivate192Address = true,
-                    hasSiteLocalAddress = true,
-                    hasLinkLocalAddress = true,
+                    ipv4 = setOf("192.168.43.1"),
+                    bssid = "02:00:00:00:00:02",
                 ),
             ),
-            preStartInterfaces = setOf("tun0", "ap0", "wlan0"),
-            primaryInterface = "wlan0",
+            previousAddresses = emptySet(),
+            upstreamInterfaces = setOf("wlan0"),
+            configuredBssid = null,
         )
 
-        assertEquals("ap0", selected)
+        assertEquals("ap0", selected?.name)
     }
 
     @Test
-    fun mapsWpa3TransitionLocalOnlyHotspotToWpa2ForIap2Compatibility() {
-        assertEquals(
-            Iap2WirelessSecurity.NONE,
-            mapLocalOnlySoftApSecurity(SoftApConfiguration.SECURITY_TYPE_OPEN),
-        )
-        assertEquals(
-            Iap2WirelessSecurity.WPA_WPA2,
-            mapLocalOnlySoftApSecurity(SoftApConfiguration.SECURITY_TYPE_WPA2_PSK),
-        )
-        assertEquals(
-            Iap2WirelessSecurity.WPA_WPA2,
-            mapLocalOnlySoftApSecurity(SoftApConfiguration.SECURITY_TYPE_WPA3_SAE_TRANSITION),
-        )
-        assertEquals(
-            Iap2WirelessSecurity.WPA3_ONLY,
-            mapLocalOnlySoftApSecurity(SoftApConfiguration.SECURITY_TYPE_WPA3_SAE),
-        )
+    fun supportsAutoAndManualWifiP2pChannelsIncluding24GhzAnd5Ghz() {
+        assertEquals(WifiP2pBand.TWO_GHZ, WifiP2pChannels.band(WifiP2pChannels.AUTO_2_4_GHZ))
+        assertEquals(WifiP2pBand.FIVE_GHZ, WifiP2pChannels.band(WifiP2pChannels.AUTO_5_GHZ))
+        assertNull(WifiP2pChannels.band(WifiP2pChannels.AUTO))
+        assertEquals(2437, WifiP2pChannels.frequencyMhz(6))
+        assertEquals(5180, WifiP2pChannels.frequencyMhz(36))
+        assertTrue(WifiP2pChannels.isValid(WifiP2pChannels.AUTO_2_4_GHZ))
     }
 }

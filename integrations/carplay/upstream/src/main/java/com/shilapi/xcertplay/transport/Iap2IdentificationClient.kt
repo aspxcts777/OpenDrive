@@ -109,6 +109,26 @@ data class Iap2IdentificationConfig(
     }
 }
 
+internal enum class Iap2WirelessLinkRole {
+    BLUETOOTH_BOOTSTRAP,
+    RUNTIME_TUNNEL,
+}
+
+internal fun Iap2IdentificationConfig.forWirelessLink(
+    role: Iap2WirelessLinkRole,
+    wirelessIdentification: Iap2WirelessIdentification,
+): Iap2IdentificationConfig {
+    val wirelessConfig = copy(wireless = wirelessIdentification)
+    return when (role) {
+        Iap2WirelessLinkRole.BLUETOOTH_BOOTSTRAP -> wirelessConfig.copy(
+            locationInformationEnabled = false,
+            vehicleSpeedEnabled = false,
+            vehicleStatusCapabilities = emptySet(),
+        )
+        Iap2WirelessLinkRole.RUNTIME_TUNNEL -> wirelessConfig
+    }
+}
+
 /** Identification failures distinguished from the underlying iAP2 transport failure. */
 sealed class Iap2IdentificationException(message: String) : IOException(message) {
     class Rejected(parameterIds: Set<Int>, rawBody: ByteArray) : Iap2IdentificationException(

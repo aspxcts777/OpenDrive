@@ -26,11 +26,26 @@ fn read_optional_string(env: &mut JNIEnv, value: JString) -> Option<String> {
 fn new_jstring(env: &JNIEnv, value: &str) -> jstring {
     match env.new_string(value) {
         Ok(s) => s.into_raw(),
-        Err(_) => env
-            .new_string("")
-            .map(|s| s.into_raw())
-            .unwrap_or(std::ptr::null_mut()),
+        Err(_) => {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            env.new_string("")
+                .map(|s| s.into_raw())
+                .unwrap_or(std::ptr::null_mut())
+        }
     }
+}
+
+fn lock_runtime() -> std::sync::MutexGuard<'static, crate::ffi::callbacks::EngineRuntime> {
+    runtime().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn guard_jni<F, R>(default: R, f: F) -> R
+where
+    F: FnOnce() -> R,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(default)
 }
 
 #[unsafe(no_mangle)]
@@ -38,13 +53,12 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_initialize(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    if let Ok(mut rt) = runtime().lock() {
+    guard_jni(JNI_FALSE, || {
+        let mut rt = lock_runtime();
         rt.initialized = true;
         rt.record_event("NativeEngine initialized");
         JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -52,7 +66,7 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getEngineVer
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    new_jstring(&env, env!("CARGO_PKG_VERSION"))
+    guard_jni(std::ptr::null_mut(), || new_jstring(&env, env!("CARGO_PKG_VERSION")))
 }
 
 #[unsafe(no_mangle)]
@@ -64,21 +78,23 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_classifyUsbD
     manufacturer: JString,
     product: JString,
 ) -> jint {
-    let identity = DeviceIdentity {
-        vendor_id: if vendor_id >= 0 {
-            Some(vendor_id as u16)
-        } else {
-            None
-        },
-        product_id: if product_id >= 0 {
-            Some(product_id as u16)
-        } else {
-            None
-        },
-        manufacturer: read_optional_string(&mut env, manufacturer),
-        product: read_optional_string(&mut env, product),
-    };
-    classify_device(&identity).code()
+    guard_jni(0, || {
+        let identity = DeviceIdentity {
+            vendor_id: if vendor_id >= 0 {
+                Some(vendor_id as u16)
+            } else {
+                None
+            },
+            product_id: if product_id >= 0 {
+                Some(product_id as u16)
+            } else {
+                None
+            },
+            manufacturer: read_optional_string(&mut env, manufacturer),
+            product: read_optional_string(&mut env, product),
+        };
+        classify_device(&identity).code()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -88,18 +104,18 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_onDeviceDete
     device_type_code: jint,
     transport_code: jint,
 ) -> jint {
-    let device = DeviceType::from_code(device_type_code);
-    let Some(transport) = TransportKind::from_code(transport_code) else {
-        return -1;
-    };
-    let info = ConnectionInfo { device, transport };
-    let Ok(mut rt) = runtime().lock() else {
-        return -2;
-    };
-    match rt.handle_session_event(SessionEvent::DeviceDetected(info)) {
-        Ok(()) => 0,
-        Err(_) => -3,
-    }
+    guard_jni(-1, || {
+        let device = DeviceType::from_code(device_type_code);
+        let Some(transport) = TransportKind::from_code(transport_code) else {
+            return -1;
+        };
+        let info = ConnectionInfo { device, transport };
+        let mut rt = lock_runtime();
+        match rt.handle_session_event(SessionEvent::DeviceDetected(info)) {
+            Ok(()) => 0,
+            Err(_) => -3,
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -107,14 +123,14 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_startConnect
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    let Ok(mut rt) = runtime().lock() else {
-        return JNI_FALSE;
-    };
-    if rt.handle_session_event(SessionEvent::StartConnection).is_ok() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    guard_jni(JNI_FALSE, || {
+        let mut rt = lock_runtime();
+        if rt.handle_session_event(SessionEvent::StartConnection).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -122,17 +138,17 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_onConnection
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    let Ok(mut rt) = runtime().lock() else {
-        return JNI_FALSE;
-    };
-    if rt
-        .handle_session_event(SessionEvent::ConnectionSucceeded)
-        .is_ok()
-    {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    guard_jni(JNI_FALSE, || {
+        let mut rt = lock_runtime();
+        if rt
+            .handle_session_event(SessionEvent::ConnectionSucceeded)
+            .is_ok()
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -142,9 +158,7 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_onConnection
     reason: JString,
 ) -> jboolean {
     let reason_str = read_optional_string(&mut env, reason).unwrap_or_else(|| "Unknown failure".to_string());
-    let Ok(mut rt) = runtime().lock() else {
-        return JNI_FALSE;
-    };
+    let mut rt = lock_runtime();
     if rt
         .handle_session_event(SessionEvent::ConnectionFailed(reason_str))
         .is_ok()
@@ -195,22 +209,22 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_onDeviceRemo
     device_type_code: jint,
     transport_code: jint,
 ) -> jboolean {
-    let device = DeviceType::from_code(device_type_code);
-    let Some(transport) = TransportKind::from_code(transport_code) else {
-        return JNI_FALSE;
-    };
-    let info = ConnectionInfo { device, transport };
-    let Ok(mut rt) = runtime().lock() else {
-        return JNI_FALSE;
-    };
-    if rt
-        .handle_session_event(SessionEvent::DeviceRemoved(info))
-        .is_ok()
-    {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    guard_jni(JNI_FALSE, || {
+        let device = DeviceType::from_code(device_type_code);
+        let Some(transport) = TransportKind::from_code(transport_code) else {
+            return JNI_FALSE;
+        };
+        let info = ConnectionInfo { device, transport };
+        let mut rt = lock_runtime();
+        if rt
+            .handle_session_event(SessionEvent::DeviceRemoved(info))
+            .is_ok()
+        {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -218,14 +232,14 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_disconnect(
     _env: JNIEnv,
     _class: JClass,
 ) -> jboolean {
-    let Ok(mut rt) = runtime().lock() else {
-        return JNI_FALSE;
-    };
-    if rt.handle_session_event(SessionEvent::Disconnect).is_ok() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    guard_jni(JNI_FALSE, || {
+        let mut rt = lock_runtime();
+        if rt.handle_session_event(SessionEvent::Disconnect).is_ok() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -233,10 +247,7 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getSessionSt
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    runtime()
-        .lock()
-        .map(|rt| rt.session.state_code())
-        .unwrap_or(0)
+    guard_jni(0, || lock_runtime().session.state_code())
 }
 
 #[unsafe(no_mangle)]
@@ -244,11 +255,13 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getActiveDev
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    runtime()
-        .lock()
-        .ok()
-        .and_then(|rt| rt.session.active_connection().map(|c| c.device.code()))
-        .unwrap_or(0)
+    guard_jni(0, || {
+        lock_runtime()
+            .session
+            .active_connection()
+            .map(|c| c.device.code())
+            .unwrap_or(0)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -256,11 +269,13 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getActiveTra
     _env: JNIEnv,
     _class: JClass,
 ) -> jint {
-    runtime()
-        .lock()
-        .ok()
-        .and_then(|rt| rt.session.active_connection().map(|c| c.transport.code()))
-        .unwrap_or(0)
+    guard_jni(0, || {
+        lock_runtime()
+            .session
+            .active_connection()
+            .map(|c| c.transport.code())
+            .unwrap_or(0)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -268,12 +283,14 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getLastFailu
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let reason = runtime()
-        .lock()
-        .ok()
-        .and_then(|rt| rt.session.last_failure_reason().map(|s| s.to_string()))
-        .unwrap_or_default();
-    new_jstring(&env, &reason)
+    guard_jni(std::ptr::null_mut(), || {
+        let reason = lock_runtime()
+            .session
+            .last_failure_reason()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        new_jstring(&env, &reason)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -283,10 +300,11 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_updateCarPla
     stage_code: jint,
     detail: JString,
 ) {
-    let detail_str = read_optional_string(&mut env, detail).unwrap_or_default();
-    if let Ok(mut rt) = runtime().lock() {
+    guard_jni((), || {
+        let detail_str = read_optional_string(&mut env, detail).unwrap_or_default();
+        let mut rt = lock_runtime();
         rt.update_carplay_stage(CarPlayStage::from_code(stage_code), &detail_str);
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -296,10 +314,11 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_updateAndroi
     stage_code: jint,
     detail: JString,
 ) {
-    let detail_str = read_optional_string(&mut env, detail).unwrap_or_default();
-    if let Ok(mut rt) = runtime().lock() {
+    guard_jni((), || {
+        let detail_str = read_optional_string(&mut env, detail).unwrap_or_default();
+        let mut rt = lock_runtime();
         rt.update_android_auto_stage(AndroidAutoStage::from_code(stage_code), &detail_str);
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -311,7 +330,8 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_recordProtoc
     audio_packets: jlong,
     touch_events: jlong,
 ) {
-    if let Ok(mut rt) = runtime().lock() {
+    guard_jni((), || {
+        let mut rt = lock_runtime();
         match DeviceType::from_code(device_type_code) {
             DeviceType::IOS => {
                 rt.carplay.video_frames = video_frames.max(0) as u64;
@@ -325,7 +345,7 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_recordProtoc
             }
             DeviceType::Unknown => {}
         }
-    }
+    });
 }
 
 #[unsafe(no_mangle)]
@@ -333,9 +353,8 @@ pub extern "system" fn Java_com_opendrive_nativebridge_NativeEngine_getProtocolT
     env: JNIEnv,
     _class: JClass,
 ) -> jstring {
-    let summary = runtime()
-        .lock()
-        .map(|rt| rt.telemetry_summary())
-        .unwrap_or_else(|_| "state=0|device=0|transport=0|label=Unavailable".to_string());
-    new_jstring(&env, &summary)
+    guard_jni(std::ptr::null_mut(), || {
+        let summary = lock_runtime().telemetry_summary();
+        new_jstring(&env, &summary)
+    })
 }

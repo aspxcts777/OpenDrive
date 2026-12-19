@@ -36,6 +36,7 @@ import com.opendrive.ui.projection.ProjectionMode
 import com.opendrive.ui.projection.ProjectionScreen
 import com.opendrive.ui.settings.SettingsScreen
 import com.opendrive.usb.UsbPermissionReceiver
+import com.opendrive.wireless.HeadunitHotspotController
 
 class MainActivity : ComponentActivity() {
     private lateinit var coordinator: OpenDriveSessionCoordinator
@@ -142,6 +143,12 @@ class MainActivity : ComponentActivity() {
                     val dev = coordinator.getPendingWiredUsbDevice()
                     coordinator.consumePendingCarPlayVpnRequest()
                     launchCarPlayWithConsent(CarPlayTransportMode.WIRED, dev)
+                }
+            }
+            LaunchedEffect(uiState.pendingHotspotSettingsRedirect) {
+                if (uiState.pendingHotspotSettingsRedirect > 0) {
+                    coordinator.consumePendingHotspotSettingsRedirect()
+                    HeadunitHotspotController.openHotspotSettings(this@MainActivity)
                 }
             }
             LaunchedEffect(activeMode != null) {
@@ -258,6 +265,15 @@ class MainActivity : ComponentActivity() {
                         onOpenSettings = {
                             settingsFeedback = null
                             showSettings = true
+                        },
+                        onOpenWifiSettings = {
+                            HeadunitHotspotController.openWifiSettings(this@MainActivity)
+                        },
+                        onOpenHotspotSettings = {
+                            HeadunitHotspotController.openHotspotSettings(this@MainActivity)
+                        },
+                        onSwitchToLocalHotspot = {
+                            coordinator.triggerManualHotspotFallback()
                         },
                         onExit = coordinator::stopActiveSession
                     )
@@ -502,7 +518,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        coordinator.refreshHardwareInventory()
+        coordinator.onUiResumed()
         applyImmersiveFullscreen()
     }
 

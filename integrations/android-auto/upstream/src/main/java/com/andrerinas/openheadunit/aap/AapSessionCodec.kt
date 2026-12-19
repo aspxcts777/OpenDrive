@@ -74,11 +74,11 @@ class AapSessionCodec internal constructor(
     ): AapVersionNegotiation.Result? {
         lastErrorDetail = null
         val isUsb = connection.type == ProjectionConnection.Type.USB
-        if (isUsb) SystemClock.sleep(400)
+        if (isUsb) SystemClock.sleep(75)
 
         val frames = HandshakeFrameReader(
             nowMillis,
-            if (isUsb) 100 else 1,
+            if (isUsb) 40 else 1,
             skipEncryptedFrames = true
         ) { bytes, length, timeout ->
             if (isRetired() || !connection.isConnected) -1
@@ -86,7 +86,7 @@ class AapSessionCodec internal constructor(
         }
 
         if (isUsb) {
-            val drainDeadline = nowMillis() + 400
+            val drainDeadline = nowMillis() + 120
             try {
                 while (!isRetired() && frames.readFrame(drainDeadline, stopOnIdle = true) != null) {
                     // Drain stale cleartext/encrypted frames from prior session.
@@ -98,7 +98,7 @@ class AapSessionCodec internal constructor(
         }
 
         val versionReq = Messages.versionRequest(major, minor)
-        val attempts = HandshakeMessagePolicy.versionRequests(isUsb)
+        val attempts = maxOf(HandshakeMessagePolicy.versionRequests(isUsb), if (isUsb) 5 else 2)
         val deadline = nowMillis() + 10_000L
         var negotiated: AapVersionNegotiation.Result? = null
 
@@ -110,7 +110,7 @@ class AapSessionCodec internal constructor(
                 lastFailure = HandshakeFailure.TRANSPORT_ERROR
                 lastErrorDetail = "Failed to send GAL version request"
                 if (isUsb && attempt < attempts) {
-                    SystemClock.sleep(200)
+                    SystemClock.sleep(250)
                     continue
                 }
                 AppLog.w("AapSessionCodec: failed to send VersionRequest ($sent/${versionReq.size})")

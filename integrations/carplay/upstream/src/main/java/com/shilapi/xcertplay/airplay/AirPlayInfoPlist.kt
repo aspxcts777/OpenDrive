@@ -24,6 +24,9 @@ object AirPlayInfoPlist {
     private const val PRIORITY_NICE_TO_HAVE = 100
     private const val CONSTRAINT_ANYTIME = 100
 
+    fun features(config: AirPlayConfig): Long =
+        if (config.disableAudioOutput) CARPLAY_FEATURES_NO_AUDIO else CARPLAY_FEATURES
+
     fun build(config: AirPlayConfig, enabledFeatures: Set<String>? = null): Map<String, Any?> {
         val cluster = config.cluster.takeIf { enabledFeatures == null || "altScreen" in enabledFeatures }
         val displays = arrayListOf<Any?>(

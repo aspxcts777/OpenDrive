@@ -58,5 +58,6 @@ dependencies {
     implementation("androidx.media3:media3-container:1.11.1")
     implementation("org.bouncycastle:bcprov-jdk18on:1.79")
     implementation("com.plasmoverse:concentus:1.0.0")
+    implementation("org.jmdns:jmdns:3.6.3")
     testImplementation("junit:junit:4.13.2")
 }

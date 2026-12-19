@@ -2,13 +2,11 @@ package com.shilapi.xcertplay.network
 
 import android.content.Context
 import android.net.ConnectivityManager
-import android.net.MacAddress
 import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
 import androidx.annotation.RequiresApi
 import com.shilapi.xcertplay.transport.Iap2WirelessSecurity
@@ -18,8 +16,9 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.SocketException
-import java.net.UnknownHostException
 import java.util.Collections
+import java.util.UUID
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,7 +28,8 @@ import java.util.concurrent.TimeUnit
  * the AP interface is usable. The reservation and multicast lock stay owned by this instance
  * until [close].
  */
-class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
+@RequiresApi(Build.VERSION_CODES.O)
+class LocalOnlyHotspotManager(context: Context, private val onDiagnostic: (String) -> Unit = {}) : WirelessHotspotManager {
     private val connectivityManager =
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val wifiManager = context.applicationContext.getSystemService(WifiManager::class.java)
@@ -39,7 +39,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private var startAttempt: StartAttempt? = null
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var multicastLock: WifiManager.MulticastLock? = null
-    private var callbackThread: HandlerThread? = null
+    private var radioObserver: LocalOnlyHotspotRadioInfo? = null
     private var stopped = false
     private var closed = false
 
@@ -62,93 +62,244 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
             startAttempt = attempt
         }
 
-        val thread = HandlerThread("xcertplay-local-only-hotspot").apply { start() }
-        attempt.thread = thread
         var acquiredMulticastLock: WifiManager.MulticastLock? = null
+        val radioInfo = LocalOnlyHotspotRadioInfo(wifiManager)
+        var observerAdopted = false
         val deadlineNanos = deadlineAfter(timeoutMillis)
-        val preStartInterfaces = networkInterfaceNames()
+        val previousAddresses = activeInterfaces().flatMap { it.siteLocalIpv4Addresses() }.toSet()
+        val previousUpstreams = upstreamInterfaceNames()
 
         try {
             ensureStartActive(attempt)
-            var acquiredReservation: WifiManager.LocalOnlyHotspotReservation? = null
-            for (retry in 0 until START_RETRY_ATTEMPTS) {
-                if (retry > 0) {
-                    val backoffNanos = minOf(
-                        TimeUnit.MILLISECONDS.toNanos(START_RETRY_BASE_MILLIS * retry),
-                        (deadlineNanos - System.nanoTime()).coerceAtLeast(0L),
-                    )
-                    if (backoffNanos <= 0L) break
-                    synchronized(stateLock) {
-                        ensureStartActiveLocked(attempt)
-                        waitNanos(backoffNanos)
-                        ensureStartActiveLocked(attempt)
-                        attempt.failure = null
-                        attempt.failureReasonCode = null
-                    }
-                }
-                ensureStartActive(attempt)
-                wifiManager.startLocalOnlyHotspot(
-                    createCallback(attempt),
-                    Handler(thread.looper),
-                )
-                try {
-                    acquiredReservation = awaitStart(attempt, deadlineNanos, timeoutMillis)
-                    break
-                } catch (startFailure: IOException) {
-                    val retryable = synchronized(stateLock) {
-                        attempt.failureReasonCode in RETRYABLE_FAILURE_REASONS &&
-                            !attempt.stopped &&
-                            !closed &&
-                            deadlineNanos - System.nanoTime() > TimeUnit.MILLISECONDS.toNanos(MIN_RETRY_WINDOW_MILLIS)
-                    }
-                    if (!retryable || retry + 1 >= START_RETRY_ATTEMPTS) {
-                        throw startFailure
-                    }
-                }
+            val supports5Ghz = runCatching { wifiManager.is5GHzBandSupported }.getOrDefault(true)
+            onDiagnostic("LocalOnlyHotspot starting with Wi-Fi client enabled=${wifiManager.isWifiEnabled} supports5Ghz=$supports5Ghz")
+            if (supports5Ghz) {
+                disconnectTwoPointFourStation()
             }
-            val activeReservation = acquiredReservation
-                ?: throw IOException("LocalOnlyHotspot did not start before timeout")
+            val requestedChannel = requestHotspot(createCallback(attempt), supports5Ghz)
+
+            val activeReservation = awaitStart(attempt, deadlineNanos, timeoutMillis)
+            radioInfo.start()
             acquiredMulticastLock = acquireMulticastLock(attempt)
             val configuration = readConfiguration(activeReservation)
+            onDiagnostic("LocalOnlyHotspot reservation band=${configuration.bandLabel} channel=${configuration.channel}")
             val apInterface = awaitApInterface(
                 bssid = configuration.bssidBytes,
-                preStartInterfaces = preStartInterfaces,
+                previousAddresses = previousAddresses,
+                previousUpstreams = previousUpstreams,
                 attempt = attempt,
                 deadlineNanos = deadlineNanos,
             )
+            val liveRadio = awaitRadioInfo(radioInfo, apInterface, configuration, attempt, deadlineNanos)
+            val got5Ghz = liveRadio?.frequencyMHz?.let { it in 5160..5895 } ?: (configuration.bandLabel == "5 GHz")
+            if (!got5Ghz) {
+                if (supports5Ghz) {
+                    onDiagnostic("LocalOnlyHotspot: hardware supports 5 GHz but firmware returned ${configuration.bandLabel}; continuing for head-unit compatibility")
+                } else {
+                    onDiagnostic("LocalOnlyHotspot: 2.4 GHz-only hardware detected; advertising ${configuration.bandLabel}")
+                }
+            }
 
             synchronized(stateLock) {
                 ensureStartActiveLocked(attempt)
                 reservation = activeReservation
                 multicastLock = acquiredMulticastLock
-                callbackThread = thread
+                radioObserver = radioInfo
+                observerAdopted = true
                 startAttempt = null
                 stopped = false
                 acquiredMulticastLock = null
+            }
+            radioInfo.watch(apInterface.bssid ?: configuration.bssid, onDiagnostic)
+
+            // With a live radio reading the channel is measured; Android 11/12 BYD units
+            // have neither a live callback nor working WEXT, so there the advertised
+            // channel degrades to the configuration's, the one this manager requested,
+            // or 36 — in that order — and the phone joining is the real verification.
+            val fallbackChannel = if (got5Ghz) 36 else 6
+            val advertisedChannel = when {
+                liveRadio != null -> wifiFrequencyMhzToChannel(liveRadio.frequencyMHz)
+                    ?: configuration.channel.takeIf { it > 0 } ?: requestedChannel ?: fallbackChannel
+                configuration.channel > 0 -> configuration.channel
+                requestedChannel != null -> requestedChannel
+                else -> fallbackChannel
+            }
+            if (liveRadio == null && configuration.channel == 0) {
+                onDiagnostic("LocalOnlyHotspot: advertising channel $advertisedChannel (band ${configuration.bandLabel}) without live verification")
             }
 
             return WirelessHotspotInfo(
                 ssid = configuration.ssid,
                 passphrase = configuration.passphrase,
                 security = configuration.security,
-                channel = configuration.channel,
-                frequencyMHz = null,
-                bssid = apInterface?.bssid ?: configuration.bssid,
-                interfaceName = apInterface?.name,
-                hostAddress = apInterface?.hostAddress,
-                bandLabel = configuration.bandLabel,
+                channel = advertisedChannel,
+                frequencyMHz = liveRadio?.frequencyMHz,
+                bssid = apInterface.bssid ?: configuration.bssid,
+                interfaceName = apInterface.name,
+                hostAddress = apInterface.hostAddress,
+                bandLabel = when (liveRadio?.frequencyMHz) {
+                    in 2412..2484 -> "2.4 GHz"
+                    in 5160..5895 -> "5 GHz"
+                    in 5955..7115 -> "6 GHz"
+                    else -> configuration.bandLabel
+                },
                 backend = WirelessHotspotBackend.LOCAL_ONLY_HOTSPOT,
             )
         } catch (failure: Exception) {
             cleanupFailedStart(attempt, acquiredMulticastLock)
             throw failure
+        } finally {
+            if (!observerAdopted) radioInfo.close()
+        }
+    }
+
+    /**
+     * Frees the radio for a 5 GHz hotspot on Android 11/12. Observed on DiLink 5.0 /
+     * Android 12: while the car's Wi-Fi client stays associated to a 2.4 GHz network, the
+     * Qualcomm stack pins the local hotspot onto the same channel even when 5 GHz was
+     * explicitly requested. Disconnecting the station first is best-effort — where the
+     * platform ignores it, the 2.4 GHz refusal message still names the Wi-Fi switch.
+     */
+    @Suppress("DEPRECATION")
+    private fun disconnectTwoPointFourStation() {
+        if (Build.VERSION.SDK_INT !in 30..32) return
+        val connection = runCatching { wifiManager.connectionInfo }.getOrNull() ?: return
+        // The BSSID is masked for ordinary apps on BYD builds, so associate on
+        // supplicant state + frequency alone; a completed 2.4 GHz association is what
+        // pins the hotspot onto 2.4 GHz.
+        val associatedOn2Point4 = connection.supplicantState ==
+            android.net.wifi.SupplicantState.COMPLETED && connection.frequency in 2412..2484
+        if (!associatedOn2Point4) return
+        onDiagnostic(
+            "LocalOnlyHotspot: car Wi-Fi client is associated on ${connection.frequency} MHz (2.4 GHz); disconnecting it so the hotspot can use 5 GHz",
+        )
+        runCatching { wifiManager.disconnect() }
+            .onFailure {
+                onDiagnostic("LocalOnlyHotspot: could not disconnect the Wi-Fi client (${it.javaClass.simpleName}); if the hotspot lands on 2.4 GHz, turn the car's Wi-Fi switch off")
+            }
+    }
+
+    /**
+     * Posts the hotspot request and returns the 5 GHz channel that was explicitly asked
+     * for, or null when the platform got the plain Android-generated AP. The caller uses
+     * the returned channel as the advertised fallback when no live radio reading exists.
+     */
+    private fun requestHotspot(callback: WifiManager.LocalOnlyHotspotCallback, supports5Ghz: Boolean): Int? {
+        // Android 13's service accepts a custom LOHS configuration from target-33+ callers
+        // with Nearby devices permission. Skip explicit 5 GHz config on 2.4 GHz-only hardware.
+        val main = Handler(Looper.getMainLooper())
+        val executor = Executor { main.post(it) }
+        if (supports5Ghz && (Build.VERSION.SDK_INT == 33 || Build.VERSION.SDK_INT >= 36)) {
+            try {
+                val builder = SoftApConfiguration.Builder()
+                SoftApConfiguration.Builder::class.java.getMethod("setSsid", String::class.java)
+                    .invoke(builder, "OpenDrive-${UUID.randomUUID().toString().take(6)}")
+                SoftApConfiguration.Builder::class.java.getMethod("setPassphrase", String::class.java, Int::class.javaPrimitiveType)
+                    .invoke(builder, UUID.randomUUID().toString().replace("-", "").take(20), SoftApConfiguration.SECURITY_TYPE_WPA2_PSK)
+                // Request the station's 5 GHz channel, or 36 without a 5 GHz station.
+                // BYD may override even a fixed channel (observed 40 -> 149), so credentials
+                // below always use the settled live callback rather than this preference.
+                @Suppress("DEPRECATION")
+                val stationFrequency = runCatching { wifiManager.connectionInfo?.frequency }.getOrNull()
+                val preferredChannel = stationFrequency?.takeIf { it in 5160..5895 }
+                    ?.let(::wifiFrequencyMhzToChannel) ?: 36
+                try {
+                    SoftApConfiguration.Builder::class.java.getMethod("setChannel", Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
+                        .invoke(builder, preferredChannel, SoftApConfiguration.BAND_5GHZ)
+                } catch (_: NoSuchMethodException) {
+                    // Android 11 has no setChannel(channel, band); asking for the band
+                    // alone still pins 5 GHz and leaves the channel to the firmware.
+                    SoftApConfiguration.Builder::class.java.getMethod("setBand", Int::class.javaPrimitiveType)
+                        .invoke(builder, SoftApConfiguration.BAND_5GHZ)
+                }
+                val method = if (Build.VERSION.SDK_INT >= 36) "startLocalOnlyHotspotWithConfiguration" else "startLocalOnlyHotspot"
+                WifiManager::class.java.getMethod(method, SoftApConfiguration::class.java, Executor::class.java,
+                    WifiManager.LocalOnlyHotspotCallback::class.java).invoke(wifiManager, builder.build(), executor, callback)
+                return preferredChannel
+            } catch (failure: ReflectiveOperationException) {
+                if (failure.cause != null && failure.cause !is SecurityException && failure.cause !is UnsupportedOperationException) {
+                    throw IOException("LocalOnlyHotspot custom startup failed", failure.cause)
+                }
+                // Unsupported firmware retains the ordinary Android-generated AP.
+            } catch (_: SecurityException) {
+                // No privileged permission is requested to enable this optional path.
+            }
+        }
+        // Main-loop callback delivery survives cancellation to close late reservations.
+        wifiManager.startLocalOnlyHotspot(callback, main)
+        return null
+    }
+
+    private fun awaitRadioInfo(
+        observer: LocalOnlyHotspotRadioInfo,
+        ap: ApInterface,
+        configuration: HotspotConfiguration,
+        attempt: StartAttempt,
+        deadlineNanos: Long,
+    ): LocalOnlyHotspotRadioInfo.Radio? {
+        val legacy = LegacyHotspotRadio.Settled()
+        val legacyStart = System.nanoTime()
+        while (true) {
+            ensureStartActive(attempt)
+            observer.settledForBssid(ap.bssid ?: configuration.bssid)?.let { return it }
+            observer.unavailableReason?.let {
+                if (configuration.channel > 0) return null
+                if (Build.VERSION.SDK_INT < 33) {
+                    val reading = LegacyHotspotRadio.read(ap.name, configuration.bandLabel)
+                    val settled = legacy.observe(reading.frequencyMHz, System.nanoTime() / 1_000_000)
+                    if (settled != null) {
+                        onDiagnostic("LocalOnlyHotspot legacy AP radio iface=${ap.name} frequency=${settled}MHz channel=${wifiFrequencyMhzToChannel(settled)}")
+                        return LocalOnlyHotspotRadioInfo.Radio(ap.bssid ?: configuration.bssid, settled)
+                    }
+                    if (System.nanoTime() - legacyStart >= TimeUnit.MILLISECONDS.toNanos(
+                            if (configuration.bandLabel == "5 GHz") 1500 else 6000
+                        )
+                    ) {
+                        if (configuration.bandLabel == "5 GHz") {
+                            // Every BYD Qualcomm tested answers WEXT with errno 95 and
+                            // Android 11/12 has no live LOHS channel callback, so an
+                            // unreadable channel cannot be treated as a broken hotspot.
+                            // The framework already confirmed the 5 GHz band, so accept
+                            // the reservation; the advertised channel falls back to the
+                            // requested one and the phone joining is the live check.
+                            onDiagnostic("LocalOnlyHotspot: 5 GHz band confirmed by configuration; live channel unreadable (${reading.error ?: "radio did not settle"}); advertising the requested channel without live verification")
+                            return null
+                        }
+                        if (configuration.bandLabel == "2.4 GHz") {
+                            if (Build.VERSION.SDK_INT < 30) {
+                                // Android 10 BYD firmware pins the local hotspot to 2.4 GHz
+                                // regardless of the Wi-Fi switch (extracted-firmware fact);
+                                // switching Wi-Fi off cannot help, so do not suggest it.
+                                throw IOException("LocalOnlyHotspot: this Android 10 firmware always places the local hotspot on 2.4 GHz; use the Car hotspot or Wi-Fi Direct")
+                            }
+                            // Observed on DiLink 5.0 / Android 12: while the car's Wi-Fi
+                            // client stays associated to a 2.4 GHz network, the Qualcomm
+                            // stack pins the local hotspot onto the same channel even when
+                            // 5 GHz was explicitly requested. Name the remedy, not the
+                            // unreadable driver channel.
+                            throw IOException("LocalOnlyHotspot: this firmware placed the hotspot on 2.4 GHz while the car's Wi-Fi client was using a 2.4 GHz network; turn the car's Wi-Fi client off and try again, or choose the Car hotspot")
+                        }
+                        throw IOException("LocalOnlyHotspot: Android ${Build.VERSION.SDK_INT} cannot read the AP channel (${reading.error ?: "radio did not settle"}); choose a 5 GHz Car hotspot or Wi-Fi Direct")
+                    }
+                } else {
+                    throw IOException("LocalOnlyHotspot: $it; cannot advertise automatic channel 0 to CarPlay")
+                }
+            }
+            val remaining = deadlineNanos - System.nanoTime()
+            if (remaining <= 0) throw IOException("LocalOnlyHotspot did not report its live channel; cannot advertise automatic channel 0 to CarPlay")
+            try {
+                TimeUnit.NANOSECONDS.sleep(minOf(remaining, INTERFACE_POLL_NANOS))
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                throw IOException("Interrupted while waiting for the LocalOnlyHotspot channel", interrupted)
+            }
         }
     }
 
     override fun close() {
         val activeReservation: WifiManager.LocalOnlyHotspotReservation?
         val activeMulticastLock: WifiManager.MulticastLock?
-        val activeCallbackThread: HandlerThread?
+        val activeObserver: LocalOnlyHotspotRadioInfo?
         synchronized(stateLock) {
             if (closed) return
             closed = true
@@ -156,15 +307,15 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
             stateLock.notifyAll()
             activeReservation = reservation
             activeMulticastLock = multicastLock
-            activeCallbackThread = callbackThread
+            activeObserver = radioObserver
+            radioObserver = null
             reservation = null
             multicastLock = null
-            callbackThread = null
         }
 
         releaseMulticastLock(activeMulticastLock)
+        activeObserver?.close()
         activeReservation?.close()
-        activeCallbackThread?.quitSafely()
     }
 
     private fun createCallback(attempt: StartAttempt): WifiManager.LocalOnlyHotspotCallback =
@@ -192,7 +343,6 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
             override fun onFailed(reason: Int) {
                 synchronized(stateLock) {
                     if (startAttempt === attempt && attempt.failure == null) {
-                        attempt.failureReasonCode = reason
                         attempt.failure = IOException(
                             "LocalOnlyHotspot failed: ${failureReason(reason)}",
                         )
@@ -299,11 +449,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         val security = mapWifiConfigurationSecurity(configuration)
         val passphrase = validatePassphrase(security, unquote(configuration.preSharedKey))
         val bssid = configuration.BSSID?.let {
-            try {
-                MacAddress.fromString(it)
-            } catch (failure: IllegalArgumentException) {
-                throw IOException("LocalOnlyHotspot reported an invalid BSSID: $it", failure)
-            }
+            parseMacAddress(it) ?: throw IOException("LocalOnlyHotspot reported an invalid BSSID: $it")
         }
         val channel = readWifiConfigurationChannel(configuration)
 
@@ -312,8 +458,8 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
             passphrase = passphrase,
             security = security,
             channel = channel,
-            bssid = bssid?.toString(),
-            bssidBytes = bssid?.toByteArray(),
+            bssid = bssid?.toMacAddressString(),
+            bssidBytes = bssid,
             bandLabel = readWifiConfigurationBandLabel(configuration, channel),
         )
     }
@@ -338,21 +484,17 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         val channel = try {
             val getter = SoftApConfiguration::class.java.getMethod("getChannel")
             val value = getter.invoke(configuration) as? Number
-            if (value == null) {
-                0
-            } else {
-                requireChannel(
-                    value.toInt(),
-                    "SoftApConfiguration.getChannel",
-                    allowAuto = true,
-                )
-            }
-        } catch (_: ReflectiveOperationException) {
-            android.util.Log.w(
-                "xcertplay-usb",
-                "Android ${Build.VERSION.RELEASE} does not expose SoftApConfiguration.getChannel; using auto (0)",
+                ?: throw IOException("SoftApConfiguration.getChannel returned no channel")
+            requireChannel(
+                value.toInt(),
+                "SoftApConfiguration.getChannel",
+                allowAuto = true,
             )
-            0
+        } catch (failure: ReflectiveOperationException) {
+            throw IOException(
+                "Android ${Build.VERSION.RELEASE} does not expose SoftApConfiguration.getChannel",
+                failure,
+            )
         }
         return channel to readLegacySoftApBandLabel(configuration, channel)
     }
@@ -360,12 +502,11 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private fun readWifiConfigurationChannel(configuration: WifiConfiguration): Int {
         val channel = try {
             WifiConfiguration::class.java.getField("apChannel").getInt(configuration)
-        } catch (_: ReflectiveOperationException) {
-            android.util.Log.w(
-                "xcertplay-usb",
-                "Android ${Build.VERSION.RELEASE} does not expose WifiConfiguration.apChannel; using auto (0)",
+        } catch (failure: ReflectiveOperationException) {
+            throw IOException(
+                "Android ${Build.VERSION.RELEASE} does not expose WifiConfiguration.apChannel",
+                failure,
             )
-            0
         }
         return requireChannel(channel, "WifiConfiguration.apChannel", allowAuto = true)
     }
@@ -374,13 +515,19 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         configuration: WifiConfiguration,
         channel: Int,
     ): String {
+        // WifiConfiguration.apBand uses its own constants (0=2.4 GHz, 1=5 GHz), which do
+        // not line up with SoftApConfiguration's band values — map them explicitly.
         val band = try {
             (WifiConfiguration::class.java.getField("apBand").get(configuration) as? Number)
                 ?.toInt()
         } catch (_: ReflectiveOperationException) {
             null
         }
-        return band?.let(::softApBandLabel) ?: legacyBandLabel(channel)
+        return when (band) {
+            0 -> "2.4 GHz"
+            1 -> "5 GHz"
+            else -> legacyBandLabel(channel)
+        }
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
@@ -399,56 +546,34 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
 
     private fun awaitApInterface(
         bssid: ByteArray?,
-        preStartInterfaces: Set<String>,
+        previousAddresses: Set<String>,
+        previousUpstreams: Set<String>,
         attempt: StartAttempt,
         deadlineNanos: Long,
-    ): ApInterface? {
-        var matchedInterfaceName: String? = null
-        var fallbackApInterface: ApInterface? = null
-        var fallbackDeadlineNanos = Long.MAX_VALUE
+    ): ApInterface {
         while (true) {
             ensureStartActive(attempt)
-            val nowNanos = System.nanoTime()
-            val networkInterface = findInterface(bssid, preStartInterfaces)
+            val networkInterface = findInterface(bssid, previousAddresses, previousUpstreams)
             if (networkInterface != null) {
-                matchedInterfaceName = networkInterface.name
                 networkInterface.hotspotAddress()?.let { hostAddress ->
-                    val linkLocalIpv6 = networkInterface.linkLocalIpv6Address()
-                    val interfaceBssid = networkInterface.hardwareAddress?.toMacAddressString()
-                        ?: linkLocalIpv6?.toEui64MacAddress()
-                    val candidate = ApInterface(
+                    val interfaceBssid = networkInterface.interfaceBssid()
+                    if (bssid == null && interfaceBssid == null) {
+                        return@let
+                    }
+                    return ApInterface(
                         name = networkInterface.name,
                         hostAddress = hostAddress,
                         bssid = interfaceBssid,
                     )
-                    if (hostAddress is Inet4Address && (bssid != null || interfaceBssid != null)) {
-                        return candidate
-                    }
-                    // Wait briefly if IPv4 DHCP or EUI-64 IPv6 SLAAC hasn't populated yet, then
-                    // fall back to whichever usable address is up on the hotspot interface.
-                    if (fallbackApInterface == null) {
-                        fallbackApInterface = candidate
-                        fallbackDeadlineNanos = minOf(deadlineNanos, nowNanos + FALLBACK_ADDRESS_GRACE_NANOS)
-                    } else {
-                        if (hostAddress is Inet4Address) {
-                            fallbackApInterface = candidate
-                        }
-                        if (nowNanos >= fallbackDeadlineNanos) {
-                            return fallbackApInterface
-                        }
-                    }
                 }
             }
 
-            val remainingNanos = deadlineNanos - nowNanos
+            val remainingNanos = deadlineNanos - System.nanoTime()
             if (remainingNanos <= 0) {
-                return fallbackApInterface ?: matchedInterfaceName?.let {
-                    ApInterface(it, null, null)
-                }
+                throw IOException("LocalOnlyHotspot started but its AP interface/address could not be identified")
             }
             try {
-                val stepNanos = minOf(remainingNanos, INTERFACE_POLL_NANOS)
-                TimeUnit.NANOSECONDS.sleep(stepNanos)
+                TimeUnit.NANOSECONDS.sleep(minOf(remainingNanos, INTERFACE_POLL_NANOS))
             } catch (interrupted: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IOException("Interrupted while waiting for the LocalOnlyHotspot interface", interrupted)
@@ -458,106 +583,47 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
 
     private fun findInterface(
         bssid: ByteArray?,
-        preStartInterfaces: Set<String>,
+        previousAddresses: Set<String>,
+        previousUpstreams: Set<String>,
     ): NetworkInterface? {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-        val candidates = Collections.list(interfaces).filter { networkInterface ->
+        val interfaces = activeInterfaces()
+        val candidates = interfaces.map { net ->
+            LocalOnlyHotspotInterfacePolicy.Candidate(net.name, net.siteLocalIpv4Addresses(), net.interfaceBssid())
+        }
+        val selected = LocalOnlyHotspotInterfacePolicy.select(
+            candidates, previousAddresses, previousUpstreams + upstreamInterfaceNames(), bssid?.toMacAddressString(),
+        ) ?: return null
+        return interfaces.singleOrNull { it.name == selected.name }
+    }
+
+    private fun activeInterfaces(): List<NetworkInterface> =
+        NetworkInterface.getNetworkInterfaces()?.let { Collections.list(it) }.orEmpty().filter { networkInterface ->
             try {
                 networkInterface.isUp && !networkInterface.isLoopback
             } catch (_: SocketException) {
                 false
             }
         }
-        if (bssid != null) {
-            candidates.firstOrNull {
-                try {
-                    it.hardwareAddress?.contentEquals(bssid) == true
-                } catch (_: SocketException) {
-                    false
-                }
-            }?.let { return it }
-        }
 
-        val primaryInterface = connectivityManager?.activeNetwork
-            ?.let { connectivityManager.getLinkProperties(it)?.interfaceName }
-        val candidatesByName = candidates.associateBy { it.name }
-        val descriptors = candidates.map { candidate ->
-            LocalOnlyInterfaceDescriptor(
-                name = candidate.name,
-                hasHotspotAddress = candidate.hotspotAddress() != null,
-                hasPrivate192Address = candidate.hasPrivate192Address(),
-                hasSiteLocalAddress = candidate.hasSiteLocalAddress(),
-                hasLinkLocalAddress = candidate.hasLinkLocalAddress(),
-            )
-        }
-        return selectLocalOnlyHotspotInterfaceName(
-            candidates = descriptors,
-            preStartInterfaces = preStartInterfaces,
-            primaryInterface = primaryInterface,
-        )?.let { candidatesByName[it] }
-    }
+    @Suppress("DEPRECATION")
+    private fun upstreamInterfaceNames(): Set<String> = connectivityManager?.allNetworks.orEmpty()
+        .mapNotNull { connectivityManager?.getLinkProperties(it)?.interfaceName }.toSet()
 
-    private fun networkInterfaceNames(): Set<String> =
-        NetworkInterface.getNetworkInterfaces()
-            ?.let {
-                Collections.list(it)
-                    .filter { networkInterface ->
-                        try {
-                            networkInterface.isUp
-                        } catch (_: SocketException) {
-                            false
-                        }
-                    }
-                    .mapTo(linkedSetOf()) { n -> n.name }
-            }
-            .orEmpty()
+    private fun NetworkInterface.siteLocalIpv4Addresses(): Set<String> =
+        Collections.list(inetAddresses).filterIsInstance<Inet4Address>()
+            .filter { it.isSiteLocalAddress }.mapNotNull { it.hostAddress }.toSet()
 
-    private fun NetworkInterface.hasPrivate192Address(): Boolean =
-        Collections.list(inetAddresses).any {
-            it is Inet4Address && it.address.size == 4 &&
-                (it.address[0].toInt() and 0xff) == 192 &&
-                (it.address[1].toInt() and 0xff) == 168
-        }
-
-    private fun NetworkInterface.hasSiteLocalAddress(): Boolean =
-        Collections.list(inetAddresses).any { it is Inet4Address && it.isSiteLocalAddress }
-
-    private fun NetworkInterface.hasLinkLocalAddress(): Boolean =
-        Collections.list(inetAddresses).any { it is Inet6Address && it.isLinkLocalAddress }
-
-    private fun NetworkInterface.linkLocalIpv6Address(): Inet6Address? {
-        for (address in Collections.list(inetAddresses)) {
-            if (address is Inet6Address && address.isLinkLocalAddress) {
-                if (address.scopeId == index) return address
-                try {
-                    return Inet6Address.getByAddress(null, address.address, this)
-                } catch (_: UnknownHostException) {
-                    continue
-                }
-            }
-        }
-        return null
-    }
+    private fun NetworkInterface.interfaceBssid(): String? =
+        runCatching { hardwareAddress?.toMacAddressString() }.getOrNull()
+            ?.takeUnless { it == "02:00:00:00:00:00" || it == "00:00:00:00:00:00" }
+            ?: Collections.list(inetAddresses).filterIsInstance<Inet6Address>()
+                .firstNotNullOfOrNull { it.toEui64MacAddress() }
 
     private fun NetworkInterface.hotspotAddress(): InetAddress? {
-        var ipv6: Inet6Address? = null
-        for (address in Collections.list(inetAddresses)) {
-            if (address is Inet4Address && !address.isLoopbackAddress && !address.isLinkLocalAddress) {
-                return address
-            }
-            if (address is Inet6Address && address.isLinkLocalAddress && ipv6 == null) {
-                ipv6 = if (address.scopeId == index) {
-                    address
-                } else {
-                    try {
-                        Inet6Address.getByAddress(null, address.address, this)
-                    } catch (_: UnknownHostException) {
-                        null
-                    }
-                }
-            }
-        }
-        return ipv6
+        val address = HotspotAddressPolicy.select(Collections.list(inetAddresses)) ?: return null
+        if (address !is Inet6Address || address.scopeId == index) return address
+        return runCatching { Inet6Address.getByAddress(null, address.address, this) }
+            .getOrDefault(address)
     }
 
     private fun ensureStartActive(attempt: StartAttempt) {
@@ -577,17 +643,14 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         multicastLock: WifiManager.MulticastLock?,
     ) {
         val failedReservation: WifiManager.LocalOnlyHotspotReservation?
-        val failedThread: HandlerThread?
         synchronized(stateLock) {
             if (startAttempt === attempt) startAttempt = null
             attempt.stopped = true
             stateLock.notifyAll()
             failedReservation = attempt.reservation
-            failedThread = attempt.thread
         }
         releaseMulticastLock(multicastLock)
         failedReservation?.close()
-        failedThread?.quitSafely()
     }
 
     private fun waitNanos(nanos: Long) {
@@ -631,8 +694,19 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     }
 
     @RequiresApi(Build.VERSION_CODES.R)
-    private fun mapSoftApSecurity(securityType: Int): Iap2WirelessSecurity =
-        mapLocalOnlySoftApSecurity(securityType)
+    private fun mapSoftApSecurity(securityType: Int): Iap2WirelessSecurity = when (securityType) {
+        SoftApConfiguration.SECURITY_TYPE_OPEN -> Iap2WirelessSecurity.NONE
+        SoftApConfiguration.SECURITY_TYPE_WPA2_PSK -> Iap2WirelessSecurity.WPA_WPA2
+        SoftApConfiguration.SECURITY_TYPE_WPA3_SAE_TRANSITION ->
+            Iap2WirelessSecurity.WPA3_TRANSITION
+        SoftApConfiguration.SECURITY_TYPE_WPA3_SAE -> Iap2WirelessSecurity.WPA3_ONLY
+        SoftApConfiguration.SECURITY_TYPE_WPA3_OWE,
+        SoftApConfiguration.SECURITY_TYPE_WPA3_OWE_TRANSITION,
+        -> throw IOException("Unsupported LocalOnlyHotspot security type: OWE")
+        else -> throw IOException(
+            "Unsupported LocalOnlyHotspot security type: $securityType",
+        )
+    }
 
     private fun mapWifiConfigurationSecurity(
         configuration: WifiConfiguration,
@@ -647,7 +721,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
         return when {
             owe -> throw IOException("Unsupported LocalOnlyHotspot security type: OWE")
             open && !wpa2 && !sae -> Iap2WirelessSecurity.NONE
-            // WPA3-SAE transition APs accept WPA2-PSK, whereas iAP2 0x5703 securityType=3 can stall iOS handoff.
+            wpa2 && sae -> Iap2WirelessSecurity.WPA3_TRANSITION
             wpa2 -> Iap2WirelessSecurity.WPA_WPA2
             sae -> Iap2WirelessSecurity.WPA3_ONLY
             else -> throw IOException(
@@ -669,6 +743,13 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
 
     private fun ByteArray.toMacAddressString(): String =
         joinToString(":") { "%02x".format(it.toInt() and 0xff) }
+
+    /** Parses `aa:bb:cc:dd:ee:ff` as `MacAddress.fromString` does; that call needs API 28. */
+    private fun parseMacAddress(value: String): ByteArray? {
+        val parts = value.split(':')
+        if (parts.size != 6 || parts.any { it.isEmpty() || it.length > 2 }) return null
+        return ByteArray(6) { index -> (parts[index].toIntOrNull(16) ?: return null).toByte() }
+    }
 
     private fun Inet6Address.toEui64MacAddress(): String? {
         val bytes = address
@@ -698,7 +779,7 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private fun legacyBandLabel(channel: Int): String = when (channel) {
         in 1..14 -> "2.4 GHz"
         in 32..177 -> "5 GHz"
-        else -> "Auto"
+        else -> "Unknown band"
     }
 
     private fun unquote(value: String?): String? {
@@ -728,10 +809,8 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     }
 
     private class StartAttempt {
-        var thread: HandlerThread? = null
         var reservation: WifiManager.LocalOnlyHotspotReservation? = null
         var failure: IOException? = null
-        var failureReasonCode: Int? = null
         var stopped = false
     }
 
@@ -754,69 +833,6 @@ class LocalOnlyHotspotManager(context: Context) : WirelessHotspotManager {
     private companion object {
         const val MULTICAST_LOCK_TAG = "xcertplay-local-only-hotspot-mdns"
         const val NANOS_PER_MILLISECOND = 1_000_000L
-        const val START_RETRY_ATTEMPTS = 5
-        const val START_RETRY_BASE_MILLIS = 500L
-        const val MIN_RETRY_WINDOW_MILLIS = 1_500L
-        val RETRYABLE_FAILURE_REASONS = setOf(
-            WifiManager.LocalOnlyHotspotCallback.ERROR_INCOMPATIBLE_MODE,
-            WifiManager.LocalOnlyHotspotCallback.ERROR_GENERIC,
-            WifiManager.LocalOnlyHotspotCallback.ERROR_NO_CHANNEL,
-        )
         val INTERFACE_POLL_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(100)
-        val FALLBACK_ADDRESS_GRACE_NANOS: Long = TimeUnit.MILLISECONDS.toNanos(500)
     }
-}
-
-internal data class LocalOnlyInterfaceDescriptor(
-    val name: String,
-    val hasHotspotAddress: Boolean,
-    val hasPrivate192Address: Boolean,
-    val hasSiteLocalAddress: Boolean,
-    val hasLinkLocalAddress: Boolean,
-)
-
-/**
- * Selects the LocalOnlyHotspot AP interface when BSSID matching is unavailable (such as when
- * Android 11+ hides `NetworkInterface.hardwareAddress`).
- */
-@RequiresApi(Build.VERSION_CODES.R)
-internal fun mapLocalOnlySoftApSecurity(securityType: Int): Iap2WirelessSecurity = when (securityType) {
-    SoftApConfiguration.SECURITY_TYPE_OPEN -> Iap2WirelessSecurity.NONE
-    SoftApConfiguration.SECURITY_TYPE_WPA2_PSK -> Iap2WirelessSecurity.WPA_WPA2
-    // WPA3-SAE transition SoftAPs accept standard WPA2-PSK clients; advertising wire value 3
-    // in 0x5703 stalls iPhone wireless bring-up before 0x4300.
-    SoftApConfiguration.SECURITY_TYPE_WPA3_SAE_TRANSITION -> Iap2WirelessSecurity.WPA_WPA2
-    SoftApConfiguration.SECURITY_TYPE_WPA3_SAE -> Iap2WirelessSecurity.WPA3_ONLY
-    SoftApConfiguration.SECURITY_TYPE_WPA3_OWE,
-    SoftApConfiguration.SECURITY_TYPE_WPA3_OWE_TRANSITION,
-    -> throw IOException("Unsupported LocalOnlyHotspot security type: OWE")
-    else -> throw IOException(
-        "Unsupported LocalOnlyHotspot security type: $securityType",
-    )
-}
-
-internal fun selectLocalOnlyHotspotInterfaceName(
-    candidates: List<LocalOnlyInterfaceDescriptor>,
-    preStartInterfaces: Set<String>,
-    primaryInterface: String?,
-): String? {
-    val nonPrimary = candidates.filter { it.name != primaryInterface }
-    val newInterfaces = candidates.filter { it.name !in preStartInterfaces && it.hasHotspotAddress }
-    newInterfaces.firstOrNull { isSoftApInterfaceName(it.name) }?.let { return it.name }
-    newInterfaces.firstOrNull()?.let { return it.name }
-
-    val apNonPrimary = nonPrimary.filter { isSoftApInterfaceName(it.name) }
-    val ordered = apNonPrimary + nonPrimary.filterNot { isSoftApInterfaceName(it.name) }
-    return ordered.firstOrNull { it.hasPrivate192Address }?.name
-        ?: ordered.firstOrNull { it.hasSiteLocalAddress }?.name
-        ?: ordered.firstOrNull { it.hasLinkLocalAddress }?.name
-        ?: ordered.firstOrNull { it.hasHotspotAddress }?.name
-}
-
-private fun isSoftApInterfaceName(name: String): Boolean {
-    val lower = name.lowercase()
-    return lower.startsWith("ap") ||
-        lower.startsWith("swlan") ||
-        lower.startsWith("softap") ||
-        lower.startsWith("wlan")
 }

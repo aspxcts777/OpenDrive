@@ -48,12 +48,28 @@ class AndroidAutoProtocolRunner(
     private val mediaPcmFilterFactory: (() -> ((ByteArray, Int, Int, Int, Int) -> Unit))? = null,
     private val onStage: (stageCode: Int, statusText: String, detail: String) -> Unit,
     private val onVideoDimensions: (width: Int, height: Int) -> Unit,
-    private val onDisconnected: (reason: String?) -> Unit
+    private val onDisconnected: (reason: String?) -> Unit,
+    private val onOemExitRequested: () -> Unit = {}
 ) : Closeable {
 
+    private data class AdvertisedVideoSpec(
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val codecResolution: Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType,
+        val frameRate: Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType,
+        val densityDpi: Int
+    )
+
+    private val advertisedVideoSpecs: List<AdvertisedVideoSpec> by lazy {
+        buildAdvertisedVideoSpecs()
+    }
+
+    private val sendLock = Any()
     private val running = AtomicBoolean(false)
     private val closedByCaller = AtomicBoolean(false)
     @Volatile private var peerStopReason: String? = null
+    @Volatile private var peerUserExit = false
     private val mediaSessionIds = ConcurrentHashMap<Int, Int>()
     private val loggedAudioChannels = ConcurrentHashMap.newKeySet<Int>()
     private val micSessionCounter = AtomicInteger(1)
@@ -194,25 +210,30 @@ class AndroidAutoProtocolRunner(
         )
         val activeCodec = codec
         val activeHandler = sendHandler
-        if (activeHandler != null && activeCodec != null) {
+        if (activeHandler != null && activeCodec != null && connection.isConnected) {
             val sentLatch = java.util.concurrent.CountDownLatch(1)
-            if (activeHandler.post {
+            val posted = synchronized(sendLock) {
+                val h = sendHandler
+                h != null && h.post {
                     runCatching { activeCodec.send(byeBye) }
                     sentLatch.countDown()
                 }
-            ) {
-                runCatching { sentLatch.await(150L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+            }
+            if (posted) {
+                runCatching { sentLatch.await(80L, java.util.concurrent.TimeUnit.MILLISECONDS) }
             }
         }
         if (!running.compareAndSet(true, false)) return
-        sendHandler?.removeCallbacksAndMessages(null)
+        synchronized(sendLock) {
+            sendHandler?.removeCallbacksAndMessages(null)
+            sendThread?.quitSafely()
+            sendThread = null
+            sendHandler = null
+        }
         codec?.retire()
         connection.disconnect()
         audioPipeline.stopAll()
         videoRenderer.stop()
-        sendThread?.quitSafely()
-        sendThread = null
-        sendHandler = null
     }
 
     fun awaitStopped(timeoutMillis: Long) {
@@ -224,8 +245,8 @@ class AndroidAutoProtocolRunner(
         var disconnectReason: String? = null
         try {
             onStage(AndroidAutoCoreStage.VERSION_NEGOTIATION, "GAL Version Negotiation", "Negotiating AAP version")
-            val keyManager = AndroidAutoKeyStore.loadKeyManager(context, config.clientCertUri, config.clientKeyUri)
-            val ssl = AapSslContext(keyManager)
+            val sslKey = sslCacheKey(config.clientCertUri, config.clientKeyUri)
+            val ssl = getOrCreateSslSession(context, sslKey, config.clientCertUri, config.clientKeyUri)
             val sessionCodec = AapSessionCodec(connection, ssl, onPeerClose = {
                 peerStopReason = "Peer closed encrypted channel"
                 AppLog.i("AndroidAutoProtocolRunner: peer closed TLS session")
@@ -242,6 +263,9 @@ class AndroidAutoProtocolRunner(
                 }
             )
             if (version == null) {
+                if (sessionCodec.lastFailure == HandshakeFailure.SSL) {
+                    invalidateSslSession(sslKey)
+                }
                 disconnectReason = buildHandshakeFailureMessage(sessionCodec.lastFailure, sessionCodec.lastErrorDetail)
                 AppLog.w("AndroidAutoProtocolRunner: $disconnectReason")
                 return
@@ -276,9 +300,14 @@ class AndroidAutoProtocolRunner(
             audioPipeline.stopAll()
             videoRenderer.stop()
             sendThread?.quitSafely()
-            onDisconnected(if (closedByCaller.get()) null else (disconnectReason ?: peerStopReason))
+            val cleanExit = closedByCaller.get() || peerUserExit
+            onDisconnected(if (cleanExit) null else (disconnectReason ?: peerStopReason))
             AppLog.i(
-                "AndroidAutoProtocolRunner: session ended (reason=${if (closedByCaller.get()) "caller_stop" else (disconnectReason ?: peerStopReason ?: "unknown")})"
+                "AndroidAutoProtocolRunner: session ended (reason=${when {
+                    closedByCaller.get() -> "caller_stop"
+                    peerUserExit -> "peer_user_exit"
+                    else -> disconnectReason ?: peerStopReason ?: "unknown"
+                }})"
             )
         }
     }
@@ -305,7 +334,7 @@ class AndroidAutoProtocolRunner(
     private fun handleControlMessage(msg: AapSessionCodec.DecodedMessage) {
         when (msg.type) {
             Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_REQUEST_VALUE -> {
-                val req = msg.parse(Control.ServiceDiscoveryRequest.newBuilder()).build()
+                val req = runCatching { msg.parse(Control.ServiceDiscoveryRequest.newBuilder()).build() }.getOrNull() ?: return
                 AppLog.i("AndroidAutoProtocolRunner: ServiceDiscoveryRequest from ${req.phoneName}")
                 onStage(AndroidAutoCoreStage.CHANNEL_SETUP, "Opening AAP Channels", req.phoneName)
                 enqueueSend(
@@ -317,16 +346,16 @@ class AndroidAutoProtocolRunner(
                 )
             }
             Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> {
-                val openReq = msg.parse(Control.ChannelOpenRequest.newBuilder()).build()
+                val openReq = runCatching { msg.parse(Control.ChannelOpenRequest.newBuilder()).build() }.getOrNull() ?: return
                 sendChannelOpenResponse(openReq.serviceId)
             }
             Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE -> {
-                val ping = msg.parse(Control.PingRequest.newBuilder()).build()
+                val ping = runCatching { msg.parse(Control.PingRequest.newBuilder()).build() }.getOrNull() ?: return
                 val resp = Control.PingResponse.newBuilder().setTimestamp(ping.timestamp).build()
                 enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_PING_RESPONSE_VALUE, resp))
             }
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
-                val req = msg.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
+                val req = runCatching { msg.parse(Control.AudioFocusRequestNotification.newBuilder()).build() }.getOrNull() ?: return
                 val state = when (req.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.RELEASE ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS
@@ -374,7 +403,13 @@ class AndroidAutoProtocolRunner(
                 val req = runCatching { msg.parse(Control.ByeByeRequest.newBuilder()).build() }.getOrNull()
                 val reasonName = req?.reason?.name ?: "UNKNOWN"
                 AppLog.i("AndroidAutoProtocolRunner: ByeByeRequest ($reasonName)")
-                peerStopReason = "Android Auto ended session ($reasonName)"
+                if (req?.reason == Control.ByeByeReason.USER_SELECTION) {
+                    peerUserExit = true
+                    peerStopReason = null
+                    runCatching { onOemExitRequested() }
+                } else {
+                    peerStopReason = "Android Auto ended session ($reasonName)"
+                }
                 val resp = Control.ByeByeResponse.newBuilder().build()
                 enqueueSend(AapMessage(Channel.ID_CTR, Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE, resp))
                 sendHandler?.post { running.set(false) } ?: running.set(false)
@@ -388,19 +423,22 @@ class AndroidAutoProtocolRunner(
             Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
                 val cfg = Media.Config.newBuilder()
                     .setStatus(Media.Config.ConfigStatus.STATUS_READY)
-                    .setMaxUnacked(if (connection.type == ProjectionConnection.Type.WIFI) 4 else 2)
-                    .addConfigurationIndices(0)
+                    .setMaxUnacked(if (connection.type == ProjectionConnection.Type.WIFI) 6 else 4)
+                    .addAllConfigurationIndices(advertisedVideoSpecs.indices)
                     .build()
                 enqueueSend(AapMessage(Channel.ID_VID, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
                 enqueueSend(VideoFocusEvent(gain = true, unsolicited = true, channel = Channel.ID_VID))
             }
             Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
-                val start = msg.parse(Media.Start.newBuilder()).build()
+                val start = runCatching { msg.parse(Media.Start.newBuilder()).build() }.getOrNull() ?: return
                 mediaSessionIds[Channel.ID_VID] = start.sessionId
+                val chosenIndex = if (start.hasConfigurationIndex()) start.configurationIndex else 0
+                val chosen = advertisedVideoSpecs.getOrNull(chosenIndex) ?: advertisedVideoSpecs.first()
+                onVideoDimensions(chosen.width, chosen.height)
                 onStage(
                     AndroidAutoCoreStage.STREAMING,
                     "Android Auto Active",
-                    "${resolvedDisplay.width}x${resolvedDisplay.height}@${config.fps}"
+                    "${chosen.width}x${chosen.height}@${chosen.fps}"
                 )
             }
             Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
@@ -417,7 +455,7 @@ class AndroidAutoProtocolRunner(
                 }
             }
             Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
-                val req = msg.parse(Media.VideoFocusRequestNotification.newBuilder()).build()
+                val req = runCatching { msg.parse(Media.VideoFocusRequestNotification.newBuilder()).build() }.getOrNull() ?: return
                 val gain = req.mode != Media.VideoFocusMode.VIDEO_FOCUS_NATIVE
                 AppLog.i("AndroidAutoProtocolRunner: VideoFocusRequest mode=${req.mode} gain=$gain")
                 enqueueSend(VideoFocusEvent(gain = gain, unsolicited = false, channel = Channel.ID_VID))
@@ -487,7 +525,7 @@ class AndroidAutoProtocolRunner(
                 enqueueSend(AapMessage(Channel.ID_MIC, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE, cfg))
             }
             Media.MsgType.MEDIA_MESSAGE_MICROPHONE_REQUEST_VALUE -> {
-                val req = msg.parse(Media.MicrophoneRequest.newBuilder()).build()
+                val req = runCatching { msg.parse(Media.MicrophoneRequest.newBuilder()).build() }.getOrNull() ?: return
                 if (req.open && config.microphoneEnabled) {
                     val sid = micSessionCounter.getAndIncrement()
                     val started = audioPipeline.startMicrophone { tsUs, pcm, len ->
@@ -545,7 +583,7 @@ class AndroidAutoProtocolRunner(
         when (msg.type) {
             Control.ControlMsgType.MESSAGE_CHANNEL_OPEN_REQUEST_VALUE -> sendChannelOpenResponse(Channel.ID_SEN)
             Sensors.SensorsMsgType.SENSOR_STARTREQUEST_VALUE -> {
-                val req = msg.parse(Sensors.SensorRequest.newBuilder()).build()
+                val req = runCatching { msg.parse(Sensors.SensorRequest.newBuilder()).build() }.getOrNull() ?: return
                 val resp = Sensors.SensorResponse.newBuilder()
                     .setStatus(Common.MessageStatus.STATUS_SUCCESS)
                     .build()
@@ -588,29 +626,103 @@ class AndroidAutoProtocolRunner(
     }
 
     private fun enqueueSend(message: AapMessage): Boolean {
-        val h = sendHandler ?: return false
-        val c = codec ?: return false
         if (!running.get()) return false
-        return h.post {
-            if (running.get()) {
-                val sent = c.send(message)
-                if (!sent && running.get()) {
-                    AppLog.w("AndroidAutoProtocolRunner: send failed; disconnecting dead transport")
-                    peerStopReason = "Transport closed"
-                    running.set(false)
-                    connection.disconnect()
+        return synchronized(sendLock) {
+            val h = sendHandler ?: return@synchronized false
+            val c = codec ?: return@synchronized false
+            if (!running.get()) return@synchronized false
+            h.post {
+                if (running.get()) {
+                    val sent = c.send(message)
+                    if (!sent && running.get()) {
+                        AppLog.w("AndroidAutoProtocolRunner: send failed; disconnecting dead transport")
+                        peerStopReason = "Transport closed"
+                        running.set(false)
+                        connection.disconnect()
+                    }
                 }
             }
         }
     }
 
-    private fun buildServiceDiscoveryResponse(): Control.ServiceDiscoveryResponse {
-        val resEnum = resolvedDisplay.codecResolution
-        val fpsEnum = if (config.fps <= 30) {
-            Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._30
-        } else {
-            Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._60
+    private fun buildAdvertisedVideoSpecs(): List<AdvertisedVideoSpec> {
+        val result = mutableListOf<AdvertisedVideoSpec>()
+        val seen = HashSet<Pair<Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType, Int>>()
+
+        fun addCandidate(
+            w: Int,
+            h: Int,
+            fps: Int,
+            resType: Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType
+        ) {
+            if (!seen.add(resType to fps)) return
+            val fr = if (fps <= 30) {
+                Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._30
+            } else {
+                Control.Service.MediaSinkService.VideoConfiguration.VideoFrameRateType._60
+            }
+            val spec = AndroidAutoDisplaySpec(w, h, resType)
+            result += AdvertisedVideoSpec(
+                width = w,
+                height = h,
+                fps = fps,
+                codecResolution = resType,
+                frameRate = fr,
+                densityDpi = AndroidAutoDisplayResolver.effectiveDensityDpi(config.densityDpi, spec)
+            )
         }
+
+        val primaryFps = if (config.fps <= 30) 30 else 60
+        addCandidate(resolvedDisplay.width, resolvedDisplay.height, primaryFps, resolvedDisplay.codecResolution)
+        if (primaryFps != 30) {
+            addCandidate(resolvedDisplay.width, resolvedDisplay.height, 30, resolvedDisplay.codecResolution)
+        }
+
+        if (resolvedDisplay.height > resolvedDisplay.width) {
+            addCandidate(
+                1080,
+                1920,
+                30,
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1080x1920
+            )
+            addCandidate(
+                720,
+                1280,
+                30,
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._720x1280
+            )
+            addCandidate(
+                800,
+                480,
+                30,
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
+            )
+        } else {
+            if (primaryFps == 60) {
+                addCandidate(
+                    1280,
+                    720,
+                    60,
+                    Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
+                )
+            }
+            addCandidate(
+                1280,
+                720,
+                30,
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._1280x720
+            )
+            addCandidate(
+                800,
+                480,
+                30,
+                Control.Service.MediaSinkService.VideoConfiguration.VideoCodecResolutionType._800x480
+            )
+        }
+        return result
+    }
+
+    private fun buildServiceDiscoveryResponse(): Control.ServiceDiscoveryResponse {
         val videoCodec = if (config.codec == AndroidAutoVideoCodec.H265) {
             Media.MediaCodecType.MEDIA_CODEC_VIDEO_H265
         } else {
@@ -635,26 +747,27 @@ class AndroidAutoProtocolRunner(
             )
             .build()
 
-        services += Control.Service.newBuilder()
-            .setId(Channel.ID_VID)
-            .setMediaSinkService(
-                Control.Service.MediaSinkService.newBuilder()
-                    .setAvailableType(videoCodec)
-                    .setAudioType(Media.AudioStreamType.NONE)
-                    .setAvailableWhileInCall(true)
-                    .addVideoConfigs(
-                        Control.Service.MediaSinkService.VideoConfiguration.newBuilder()
-                            .setCodecResolution(resEnum)
-                            .setFrameRate(fpsEnum)
-                            .setDensity(AndroidAutoDisplayResolver.effectiveDensityDpi(config.densityDpi, resolvedDisplay))
-                            .setPixelAspectRatioE4(10000)
-                            .setMarginWidth(0)
-                            .setMarginHeight(0)
-                            .setVideoCodecType(videoCodec)
-                            .build()
-                    )
+        val videoSinkBuilder = Control.Service.MediaSinkService.newBuilder()
+            .setAvailableType(videoCodec)
+            .setAudioType(Media.AudioStreamType.NONE)
+            .setAvailableWhileInCall(true)
+        advertisedVideoSpecs.forEach { spec ->
+            videoSinkBuilder.addVideoConfigs(
+                Control.Service.MediaSinkService.VideoConfiguration.newBuilder()
+                    .setCodecResolution(spec.codecResolution)
+                    .setFrameRate(spec.frameRate)
+                    .setDensity(spec.densityDpi)
+                    .setPixelAspectRatioE4(10000)
+                    .setMarginWidth(0)
+                    .setMarginHeight(0)
+                    .setVideoCodecType(videoCodec)
                     .build()
             )
+        }
+
+        services += Control.Service.newBuilder()
+            .setId(Channel.ID_VID)
+            .setMediaSinkService(videoSinkBuilder.build())
             .build()
 
         services += Control.Service.newBuilder()
@@ -771,7 +884,7 @@ class AndroidAutoProtocolRunner(
             .setHeadUnitMake(config.headUnitMake)
             .setHeadUnitModel(config.headUnitModel)
             .setHeadUnitSoftwareBuild("3")
-            .setHeadUnitSoftwareVersion("1.1.0")
+            .setHeadUnitSoftwareVersion("1.1.1")
             .setDriverPosition(
                 if (config.rightHandDrive) Control.DriverPosition.DRIVER_POSITION_RIGHT
                 else Control.DriverPosition.DRIVER_POSITION_LEFT
@@ -787,7 +900,7 @@ class AndroidAutoProtocolRunner(
                     .setHeadUnitMake(config.headUnitMake)
                     .setHeadUnitModel(config.headUnitModel)
                     .setHeadUnitSoftwareBuild("3")
-                    .setHeadUnitSoftwareVersion("1.1.0")
+                    .setHeadUnitSoftwareVersion("1.1.1")
                     .setVehicleType(1)
                     .build()
             )
@@ -802,5 +915,38 @@ class AndroidAutoProtocolRunner(
                 "(start Head unit server in Android Auto developer settings)"
         !detail.isNullOrBlank() -> "AAP handshake failed ($failure): $detail"
         else -> "AAP handshake failed ($failure)"
+    }
+
+    private companion object {
+        private val sslCacheLock = Any()
+        @Volatile private var cachedSslKey: String? = null
+        @Volatile private var cachedSslContext: AapSslContext? = null
+
+        fun sslCacheKey(certUri: String, keyUri: String): String =
+            "$certUri|$keyUri"
+
+        fun getOrCreateSslSession(
+            context: Context,
+            key: String,
+            certUri: String,
+            keyUri: String
+        ): AapSslContext = synchronized(sslCacheLock) {
+            val existing = cachedSslContext
+            if (existing != null && cachedSslKey == key) {
+                return existing.newSession()
+            }
+            val keyManager = AndroidAutoKeyStore.loadKeyManager(context, certUri, keyUri)
+            val created = AapSslContext(keyManager)
+            cachedSslKey = key
+            cachedSslContext = created
+            created.newSession()
+        }
+
+        fun invalidateSslSession(key: String) = synchronized(sslCacheLock) {
+            if (cachedSslKey == key) {
+                cachedSslKey = null
+                cachedSslContext = null
+            }
+        }
     }
 }

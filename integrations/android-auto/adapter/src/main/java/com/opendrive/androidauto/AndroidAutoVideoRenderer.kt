@@ -26,16 +26,20 @@ class AndroidAutoVideoRenderer(
     private data class QueuedUnit(
         val isConfig: Boolean,
         val bytes: ByteArray,
+        val offset: Int,
+        val length: Int,
         val ptsUs: Long
     )
 
     private val lock = Any()
+    private val fragmentLock = Any()
     private val fragmentBuffer = ByteArrayOutputStream(256 * 1024)
-    private val queue = LinkedBlockingQueue<QueuedUnit>(48)
+    private val queue = LinkedBlockingQueue<QueuedUnit>(12)
 
     @Volatile private var running = false
     @Volatile private var surface: Surface? = null
     @Volatile private var surfaceDirty = false
+    @Volatile private var detachLatch: java.util.concurrent.CountDownLatch? = null
     @Volatile private var hasVideoTraffic = false
     @Volatile private var codecType: AndroidAutoVideoCodec = AndroidAutoVideoCodec.H264
     @Volatile private var configuredWidth: Int = 1280
@@ -64,20 +68,28 @@ class AndroidAutoVideoRenderer(
     }
 
     fun setSurface(newSurface: Surface?) {
-        synchronized(lock) {
+        val waitLatch = synchronized(lock) {
             if (newSurface === surface && (!running || decoderConfigured)) {
                 return
             }
             surface = newSurface
-            if (running) {
-                surfaceDirty = true
+            if (!running) return
+            surfaceDirty = true
+            if (newSurface == null && workerThread?.isAlive == true && Thread.currentThread() !== workerThread) {
+                java.util.concurrent.CountDownLatch(1).also { detachLatch = it }
+            } else {
+                null
             }
+        }
+        workerThread?.interrupt()
+        if (waitLatch != null) {
+            runCatching { waitLatch.await(300L, TimeUnit.MILLISECONDS) }
         }
     }
 
     fun submitFragment(flags: Int, isCodecConfig: Boolean, data: ByteArray, offset: Int, size: Int) {
         if (!running) return
-        val assembled: ByteArray = synchronized(lock) {
+        val assembled: ByteArray = synchronized(fragmentLock) {
             if (!running) return
             val isFirst = AapMessageFraming.carriesMessageType(flags)
             val isLast = AapMessageFraming.isLast(flags)
@@ -96,12 +108,11 @@ class AndroidAutoVideoRenderer(
 
         if (isCodecConfig) {
             csd = assembled
-            queue.offer(QueuedUnit(isConfig = true, bytes = assembled, ptsUs = 0L))
+            queue.offer(QueuedUnit(isConfig = true, bytes = assembled, offset = 0, length = assembled.size, ptsUs = 0L))
         } else {
             // AAP MEDIA_MESSAGE_DATA carries an 8-byte presentation timestamp prefix.
             if (assembled.size <= 8) return
             val ptsUs = readBe64(assembled, 0)
-            val nalPayload = assembled.copyOfRange(8, assembled.size)
             while (queue.remainingCapacity() == 0 && running) {
                 val dropped = queue.peek()
                 if (dropped != null && !dropped.isConfig) {
@@ -110,7 +121,7 @@ class AndroidAutoVideoRenderer(
                     break
                 }
             }
-            queue.offer(QueuedUnit(isConfig = false, bytes = nalPayload, ptsUs = ptsUs))
+            queue.offer(QueuedUnit(isConfig = false, bytes = assembled, offset = 8, length = assembled.size - 8, ptsUs = ptsUs))
         }
     }
 
@@ -119,8 +130,10 @@ class AndroidAutoVideoRenderer(
             running = false
             surfaceDirty = false
             hasVideoTraffic = false
+            detachLatch?.countDown()
+            detachLatch = null
             queue.clear()
-            fragmentBuffer.reset()
+            synchronized(fragmentLock) { fragmentBuffer.reset() }
             csd = null
             val current = workerThread
             workerThread = null
@@ -136,11 +149,16 @@ class AndroidAutoVideoRenderer(
     }
 
     private fun decodeLoop() {
+        runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
         val info = MediaCodec.BufferInfo()
+        var pendingFramesInFlight = 0
         while (running) {
             var needKeyframe = false
             synchronized(lock) {
-                if (!running) return
+                if (!running) {
+                    detachLatch?.countDown()
+                    return
+                }
                 if (surfaceDirty) {
                     surfaceDirty = false
                     val target = surface
@@ -156,6 +174,8 @@ class AndroidAutoVideoRenderer(
                                 releaseDecoderLocked()
                             }
                         }
+                        detachLatch?.countDown()
+                        detachLatch = null
                     } else {
                         if (decoderConfigured && activeCodec != null) {
                             val swapped = runCatching {
@@ -180,12 +200,14 @@ class AndroidAutoVideoRenderer(
                 onRequestKeyframe()
             }
 
+            val pollTimeoutMs = if (pendingFramesInFlight > 0) 4L else 12L
             val item = try {
-                queue.poll(25, TimeUnit.MILLISECONDS)
+                queue.poll(pollTimeoutMs, TimeUnit.MILLISECONDS)
             } catch (_: InterruptedException) {
                 if (!running) break else continue
             }
 
+            var queuedFrame = false
             if (item != null) {
                 if (item.isConfig) {
                     synchronized(lock) {
@@ -195,6 +217,7 @@ class AndroidAutoVideoRenderer(
                         csd = item.bytes
                         if (!unchanged && surface != null) {
                             reconfigureDecoderLocked()
+                            pendingFramesInFlight = 0
                         }
                     }
                 } else {
@@ -203,20 +226,27 @@ class AndroidAutoVideoRenderer(
                         hasVideoTraffic = true
                         if (!decoderConfigured && surface != null) {
                             reconfigureDecoderLocked()
+                            pendingFramesInFlight = 0
                         }
                         decoder
                     }
                     if (codec != null) {
-                        feedInput(codec, item.bytes, item.ptsUs)
+                        if (feedInput(codec, item.bytes, item.offset, item.length, item.ptsUs)) {
+                            pendingFramesInFlight++
+                            queuedFrame = true
+                        }
                     }
                 }
             }
 
             val active = synchronized(lock) { decoder }
             if (active != null) {
-                drainOutput(active, info)
+                val waitUs = if (queuedFrame || pendingFramesInFlight > 0) 2_500L else 0L
+                val drained = drainOutput(active, info, waitUs)
+                pendingFramesInFlight = (pendingFramesInFlight - drained).coerceAtLeast(0)
             }
         }
+        detachLatch?.countDown()
     }
 
     private fun reconfigureDecoderLocked() {
@@ -230,8 +260,16 @@ class AndroidAutoVideoRenderer(
             val codec = MediaCodec.createDecoderByType(mime)
             val format = MediaFormat.createVideoFormat(mime, configuredWidth, configuredHeight).apply {
                 csd?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                setInteger(MediaFormat.KEY_PRIORITY, 0)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    val supportsLowLatency = runCatching {
+                        codec.codecInfo.getCapabilitiesForType(mime)
+                            .isFeatureSupported(android.media.MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
+                    }.getOrDefault(false)
+                    if (supportsLowLatency) {
+                        setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                    }
                 }
             }
             codec.configure(format, targetSurface, null, 0)
@@ -248,6 +286,7 @@ class AndroidAutoVideoRenderer(
                     val swCodec = MediaCodec.createByCodecName(swName)
                     val format = MediaFormat.createVideoFormat(mime, configuredWidth, configuredHeight).apply {
                         csd?.let { setByteBuffer("csd-0", ByteBuffer.wrap(it)) }
+                        setInteger(MediaFormat.KEY_PRIORITY, 0)
                     }
                     swCodec.configure(format, targetSurface, null, 0)
                     swCodec.start()
@@ -308,15 +347,17 @@ class AndroidAutoVideoRenderer(
         }
     }
 
-    private fun feedInput(codec: MediaCodec, bytes: ByteArray, ptsUs: Long) {
+    private fun feedInput(codec: MediaCodec, bytes: ByteArray, offset: Int, length: Int, ptsUs: Long): Boolean {
+        var queued = false
         runCatching {
             val idx = codec.dequeueInputBuffer(10_000L)
             if (idx >= 0) {
-                val buf = codec.getInputBuffer(idx) ?: return
+                val buf = codec.getInputBuffer(idx) ?: return false
                 buf.clear()
-                if (bytes.size <= buf.capacity()) {
-                    buf.put(bytes)
-                    codec.queueInputBuffer(idx, 0, bytes.size, ptsUs, 0)
+                if (length in 1..buf.capacity()) {
+                    buf.put(bytes, offset, length)
+                    codec.queueInputBuffer(idx, 0, length, ptsUs, 0)
+                    queued = true
                 } else {
                     codec.queueInputBuffer(idx, 0, 0, ptsUs, 0)
                 }
@@ -332,23 +373,27 @@ class AndroidAutoVideoRenderer(
                 }
             }
         }
+        return queued
     }
 
-    private fun drainOutput(codec: MediaCodec, info: MediaCodec.BufferInfo) {
+    private fun drainOutput(codec: MediaCodec, info: MediaCodec.BufferInfo, firstWaitUs: Long = 0L): Int {
+        var rendered = 0
         runCatching {
-            var idx = codec.dequeueOutputBuffer(info, 0L)
+            var idx = codec.dequeueOutputBuffer(info, firstWaitUs)
             while (idx >= 0 || idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     val fmt = codec.outputFormat
-                    val w = if (fmt.containsKey("crop-right") && fmt.containsKey("crop-left")) {
-                        fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
-                    } else {
-                        fmt.getInteger(MediaFormat.KEY_WIDTH)
+                    val w = when {
+                        fmt.containsKey("crop-right") && fmt.containsKey("crop-left") ->
+                            fmt.getInteger("crop-right") - fmt.getInteger("crop-left") + 1
+                        fmt.containsKey(MediaFormat.KEY_WIDTH) -> fmt.getInteger(MediaFormat.KEY_WIDTH)
+                        else -> configuredWidth
                     }
-                    val h = if (fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top")) {
-                        fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
-                    } else {
-                        fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                    val h = when {
+                        fmt.containsKey("crop-bottom") && fmt.containsKey("crop-top") ->
+                            fmt.getInteger("crop-bottom") - fmt.getInteger("crop-top") + 1
+                        fmt.containsKey(MediaFormat.KEY_HEIGHT) -> fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                        else -> configuredHeight
                     }
                     if (w > 0 && h > 0) {
                         configuredWidth = w
@@ -357,6 +402,7 @@ class AndroidAutoVideoRenderer(
                     }
                 } else if (idx >= 0) {
                     codec.releaseOutputBuffer(idx, true)
+                    rendered++
                     if (surface == null) {
                         synchronized(lock) { drainParkingLocked() }
                     } else {
@@ -376,6 +422,7 @@ class AndroidAutoVideoRenderer(
                 }
             }
         }
+        return rendered
     }
 
     private fun readBe64(buf: ByteArray, offset: Int): Long {
